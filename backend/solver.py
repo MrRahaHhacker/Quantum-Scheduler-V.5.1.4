@@ -14,25 +14,47 @@ from .data_utils import (
 )
 
 
+STAGNATION_STOP_SECONDS = 30.0
+HEARTBEAT_LOG_SECONDS = 10.0
+
+
 class _ProgressCallback(cp_model.CpSolverSolutionCallback):
-    def __init__(self, log_fn: Callable[[str], None], cancel_event: threading.Event):
+    def __init__(
+        self,
+        log_fn: Callable[[str], None],
+        cancel_event: threading.Event,
+        accept_best_event: Optional[threading.Event] = None,
+        progress_fn: Optional[Callable[[int, int, float], None]] = None,
+    ):
         super().__init__()
         self._log_fn = log_fn
         self._cancel_event = cancel_event
+        self._accept_best_event = accept_best_event
+        self._progress_fn = progress_fn
         self.solutions = 0
+        self.best_objective: Optional[int] = None
+        self.last_solution_time = time.monotonic()
         self._last_log = 0.0
 
     def on_solution_callback(self):
         self.solutions += 1
         now = time.monotonic()
-        if self._cancel_event.is_set():
+        self.last_solution_time = now
+        obj = int(self.ObjectiveValue())
+        self.best_objective = obj
+        elapsed = self.WallTime()
+        if self._progress_fn is not None:
+            self._progress_fn(self.solutions, obj, elapsed)
+        if self._cancel_event.is_set() or (
+            self._accept_best_event is not None and self._accept_best_event.is_set()
+        ):
             self.StopSearch()
             return
         if self.solutions == 1 or now - self._last_log >= 2.0:
             self._last_log = now
             self._log_fn(
                 f"Feasible solution #{self.solutions} found "
-                f"(objective: {int(self.ObjectiveValue())}, elapsed: {self.WallTime():.1f}s)"
+                f"(objective: {obj}, elapsed: {elapsed:.1f}s)"
             )
 
 
@@ -466,6 +488,8 @@ def _build_and_solve(
     log_fn: Callable[[str], None],
     cancel_event: threading.Event,
     relaxed: bool = False,
+    accept_best_event: Optional[threading.Event] = None,
+    progress_fn: Optional[Callable[[int, int, float], None]] = None,
 ) -> Dict[str, Any]:
     """Build and solve one CP-SAT model pass (strict compact, strict flexible, or relaxed best-effort)."""
     courses = entities["courses"]
@@ -912,8 +936,61 @@ def _build_and_solve(
     solver.parameters.max_time_in_seconds = float(time_limit)
     solver.parameters.num_search_workers = 4
 
-    callback = _ProgressCallback(log_fn, cancel_event)
-    status = solver.Solve(model, callback)
+    callback = _ProgressCallback(log_fn, cancel_event, accept_best_event, progress_fn)
+    done_event = threading.Event()
+    solve_start = time.monotonic()
+
+    def _safe_stop():
+        try:
+            solver.StopSearch()
+        except Exception:
+            pass
+
+    def _watchdog():
+        last_heartbeat = solve_start
+        while not done_event.wait(0.2):
+            now = time.monotonic()
+            elapsed = now - solve_start
+            if cancel_event.is_set():
+                _safe_stop()
+                break
+            if accept_best_event is not None and accept_best_event.is_set() and callback.solutions > 0:
+                log_fn(
+                    f"Using best solution #{callback.solutions} "
+                    f"(objective: {callback.best_objective}) — stopping optimization..."
+                )
+                _safe_stop()
+                break
+            if (
+                callback.solutions > 0
+                and (now - callback.last_solution_time) >= STAGNATION_STOP_SECONDS
+            ):
+                log_fn(
+                    f"No better solution for {int(STAGNATION_STOP_SECONDS)}s — stopping early "
+                    f"and saving best feasible solution #{callback.solutions} (objective: {callback.best_objective})."
+                )
+                _safe_stop()
+                break
+            if (now - last_heartbeat) >= HEARTBEAT_LOG_SECONDS:
+                last_heartbeat = now
+                if callback.solutions > 0:
+                    log_fn(
+                        f"Optimizing best solution #{callback.solutions} (obj {callback.best_objective}) "
+                        f"— elapsed {int(elapsed)}s / {int(time_limit)}s..."
+                    )
+                else:
+                    log_fn(
+                        f"Still searching for first feasible solution... "
+                        f"elapsed {int(elapsed)}s / {int(time_limit)}s"
+                    )
+
+    watcher = threading.Thread(target=_watchdog, daemon=True)
+    watcher.start()
+    try:
+        status = solver.Solve(model, callback)
+    finally:
+        done_event.set()
+        watcher.join(timeout=1.0)
 
     if cancel_event.is_set():
         return {"status": "CANCELLED"}
@@ -1122,6 +1199,8 @@ def solve_timetable_ortools(
     mode: str,
     log_fn: Callable[[str], None],
     cancel_event: threading.Event,
+    accept_best_event: Optional[threading.Event] = None,
+    progress_fn: Optional[Callable[[int, int, float], None]] = None,
 ) -> Dict[str, Any]:
     """
     Resilient 3-stage OR-Tools CP-SAT solver:
@@ -1219,12 +1298,14 @@ def solve_timetable_ortools(
         fallback_used = True
         effective_mode = "best_effort"
         chosen_res = _build_and_solve(
-            entities, settings, "flexible", min(time_limit, 90), log_fn, cancel_event, relaxed=True
+            entities, settings, "flexible", min(time_limit, 90), log_fn, cancel_event,
+            relaxed=True, accept_best_event=accept_best_event, progress_fn=progress_fn,
         )
     else:
         # Stage 1: Exact requested mode
         res1 = _build_and_solve(
-            entities, settings, requested_mode, time_limit, log_fn, cancel_event, relaxed=False
+            entities, settings, requested_mode, time_limit, log_fn, cancel_event,
+            relaxed=False, accept_best_event=accept_best_event, progress_fn=progress_fn,
         )
         if res1["status"] == "CANCELLED":
             log_fn("Solver cancelled by user.")
@@ -1250,7 +1331,8 @@ def solve_timetable_ortools(
                 fallback_used = True
                 effective_mode = "flexible"
                 res2 = _build_and_solve(
-                    entities, settings, "flexible", min(time_limit, 120), log_fn, cancel_event, relaxed=False
+                    entities, settings, "flexible", min(time_limit, 120), log_fn, cancel_event,
+                    relaxed=False, accept_best_event=accept_best_event, progress_fn=progress_fn,
                 )
                 if res2["status"] == "CANCELLED":
                     log_fn("Solver cancelled by user.")
@@ -1291,7 +1373,8 @@ def solve_timetable_ortools(
                 fallback_used = True
                 effective_mode = "best_effort"
                 chosen_res = _build_and_solve(
-                    entities, settings, "flexible", min(time_limit, 90), log_fn, cancel_event, relaxed=True
+                    entities, settings, "flexible", min(time_limit, 90), log_fn, cancel_event,
+                    relaxed=True, accept_best_event=accept_best_event, progress_fn=progress_fn,
                 )
 
     if chosen_res is None or chosen_res["status"] == "CANCELLED":

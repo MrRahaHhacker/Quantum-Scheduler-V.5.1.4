@@ -24,9 +24,22 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
   const [resultState, setResultState] = useState<'idle' | 'completed' | 'failed' | 'cancelled'>('idle');
   const [createdVersionId, setCreatedVersionId] = useState<number | null>(null);
   const [lastMetrics, setLastMetrics] = useState<VersionMetrics | null>(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [bestSolutions, setBestSolutions] = useState(0);
+  const [bestObjective, setBestObjective] = useState<number | null>(null);
+  const [stoppingMode, setStoppingMode] = useState<'none' | 'cancel' | 'save'>('none');
 
   const esRef = useRef<EventSource | null>(null);
   const logBoxRef = useRef<HTMLPreElement | null>(null);
+
+  useEffect(() => {
+    if (!running) return;
+    const start = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - start) / 1000));
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [running]);
 
   useEffect(() => {
     if (logBoxRef.current) {
@@ -45,6 +58,10 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
     setResultState('idle');
     setCreatedVersionId(null);
     setLastMetrics(null);
+    setElapsedSec(0);
+    setBestSolutions(0);
+    setBestObjective(null);
+    setStoppingMode('none');
     setLogs([`Starting OR-Tools solver in '${mode}' mode...`]);
     try {
       const { job_id } = await api.startSolver(mode, label.trim());
@@ -57,11 +74,15 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
           const data = JSON.parse(event.data);
           if (data.type === 'log') {
             setLogs((prev) => [...prev, String(data.message)]);
+          } else if (data.type === 'progress') {
+            if (typeof data.solutions === 'number') setBestSolutions(data.solutions);
+            if (typeof data.objective === 'number') setBestObjective(data.objective);
           } else if (data.type === 'done') {
             es.close();
             esRef.current = null;
             setRunning(false);
             setJobId(null);
+            setStoppingMode('none');
             if (data.metrics) {
               setLastMetrics(data.metrics as VersionMetrics);
             }
@@ -100,9 +121,11 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
         esRef.current = null;
         setRunning(false);
         setJobId(null);
+        setStoppingMode('none');
       };
     } catch (err) {
       setRunning(false);
+      setStoppingMode('none');
       setResultState('failed');
       setLogs((prev) => [...prev, `Error: ${err instanceof Error ? err.message : 'Failed to start job.'}`]);
       notify(err instanceof Error ? err.message : 'Failed to start generator.', 'error');
@@ -110,12 +133,24 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
   };
 
   const handleCancel = async () => {
-    if (!jobId) return;
+    if (!jobId || stoppingMode !== 'none') return;
+    setStoppingMode('cancel');
     try {
       await api.cancelSolver(jobId);
-      setLogs((prev) => [...prev, 'Cancellation requested — stopping search...']);
+      setLogs((prev) => [...prev, 'Cancellation requested — stopping search immediately...']);
     } catch {
-      // ignore cancel errors
+      setStoppingMode('none');
+    }
+  };
+
+  const handleUseBest = async () => {
+    if (!jobId || stoppingMode !== 'none') return;
+    setStoppingMode('save');
+    try {
+      await api.stopAndSaveSolver(jobId);
+      setLogs((prev) => [...prev, `Accepting best solution #${bestSolutions} — finalizing and saving...`]);
+    } catch {
+      setStoppingMode('none');
     }
   };
 
@@ -206,7 +241,7 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
               placeholder="e.g., Sem-V Draft 1"
               className="w-full px-3 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
             />
-            <div className="flex items-center gap-3 pt-1">
+            <div className="flex flex-wrap items-center gap-2.5 pt-1">
               <button
                 type="button"
                 onClick={handleStart}
@@ -214,16 +249,30 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
                 className="inline-flex items-center gap-2 px-5 py-2.5 bg-indigo-600 text-white text-sm font-semibold rounded-lg hover:bg-indigo-700 disabled:opacity-60 transition-colors cursor-pointer"
               >
                 <Play className="w-4 h-4" />
-                <span>{running ? 'Solving...' : 'Generate Timetable'}</span>
+                <span>{running ? `Solving (${elapsedSec}s)...` : 'Generate Timetable'}</span>
               </button>
+              {running && bestSolutions > 0 && (
+                <button
+                  type="button"
+                  onClick={handleUseBest}
+                  disabled={stoppingMode !== 'none'}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 bg-emerald-700 text-white text-sm font-semibold rounded-lg hover:bg-emerald-800 disabled:opacity-60 transition-colors cursor-pointer"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>
+                    {stoppingMode === 'save' ? 'Saving Best...' : `Use Best Found (#${bestSolutions})`}
+                  </span>
+                </button>
+              )}
               {running && (
                 <button
                   type="button"
                   onClick={handleCancel}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 bg-white text-red-700 border border-red-300 text-sm font-semibold rounded-lg hover:bg-red-50 transition-colors cursor-pointer"
+                  disabled={stoppingMode !== 'none'}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 bg-white text-red-700 border border-red-300 text-sm font-semibold rounded-lg hover:bg-red-50 disabled:opacity-60 transition-colors cursor-pointer"
                 >
                   <Square className="w-3.5 h-3.5" />
-                  <span>Cancel</span>
+                  <span>{stoppingMode === 'cancel' ? 'Stopping...' : 'Cancel'}</span>
                 </button>
               )}
             </div>
@@ -280,10 +329,20 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
 
       {/* Resizable Streaming Console */}
       <div className="bg-slate-950 border border-slate-800 rounded-xl overflow-hidden">
-        <div className="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between">
+        <div className="px-4 py-2.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-medium text-slate-300">Solver Output Logs</span>
-          <span className="text-xs font-mono text-slate-400">
-            {running ? 'Running' : resultState === 'completed' ? 'Completed' : resultState === 'failed' ? 'Failed' : resultState === 'cancelled' ? 'Cancelled' : 'Idle'}
+          <span className="text-xs font-mono text-slate-400 tabular-nums">
+            {running
+              ? bestSolutions > 0
+                ? `Optimizing · ${elapsedSec}s · Best #${bestSolutions} (obj ${bestObjective ?? '—'})`
+                : `Searching · ${elapsedSec}s`
+              : resultState === 'completed'
+                ? 'Completed'
+                : resultState === 'failed'
+                  ? 'Failed'
+                  : resultState === 'cancelled'
+                    ? 'Cancelled'
+                    : 'Idle'}
           </span>
         </div>
         <pre

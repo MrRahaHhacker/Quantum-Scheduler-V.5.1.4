@@ -67,6 +67,7 @@ class SolverJob:
         self.mode = mode
         self.label = label
         self.cancel_event = threading.Event()
+        self.accept_best_event = threading.Event()
         self.log_queue: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
         self.logs: List[str] = []
         self.status = "running"  # running | completed | failed | cancelled
@@ -76,6 +77,14 @@ class SolverJob:
     def emit_log(self, msg: str) -> None:
         self.logs.append(msg)
         self.log_queue.put({"type": "log", "message": msg})
+
+    def emit_progress(self, solutions: int, objective: int, elapsed: float) -> None:
+        self.log_queue.put({
+            "type": "progress",
+            "solutions": solutions,
+            "objective": objective,
+            "elapsed": round(elapsed, 1),
+        })
 
     def finish(
         self,
@@ -581,6 +590,8 @@ def _run_solver_job(job: SolverJob, entities: Dict[str, Any], settings: Dict[str
             mode=job.mode,
             log_fn=job.emit_log,
             cancel_event=job.cancel_event,
+            accept_best_event=job.accept_best_event,
+            progress_fn=job.emit_progress,
         )
         if result["cancelled"]:
             job.finish("cancelled", error=result["error"])
@@ -671,6 +682,16 @@ def cancel_solver(job_id: str):
     if not job:
         raise HTTPException(404, "Solver job not found.")
     job.cancel_event.set()
+    return {"ok": True, "job_id": job_id}
+
+
+@app.post("/api/solver/stop-and-save/{job_id}", dependencies=[Depends(require_admin)])
+def stop_and_save_solver(job_id: str):
+    with _jobs_lock:
+        job = _active_jobs.get(job_id)
+    if not job:
+        raise HTTPException(404, "Solver job not found.")
+    job.accept_best_event.set()
     return {"ok": True, "job_id": job_id}
 
 

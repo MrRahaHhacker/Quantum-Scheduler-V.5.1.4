@@ -108,6 +108,8 @@ export const api = {
     }),
   cancelSolver: (jobId: string) =>
     request<{ ok: boolean }>(`/api/solver/cancel/${jobId}`, { method: 'POST' }),
+  stopAndSaveSolver: (jobId: string) =>
+    request<{ ok: boolean }>(`/api/solver/stop-and-save/${jobId}`, { method: 'POST' }),
   solverStreamUrl: (jobId: string) =>
     `${API_BASE}/api/solver/stream/${jobId}?token=${encodeURIComponent(sessionToken || '')}`,
 
