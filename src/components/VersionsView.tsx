@@ -140,11 +140,21 @@ export const VersionsView: React.FC<VersionsViewProps> = ({
                       )}
                     </td>
                     <td className="px-4 py-3 text-xs text-slate-700">
-                      <span className="capitalize font-medium">{v.mode}</span>
+                      <span className="font-medium">
+                        {v.mode === 'best_effort'
+                          ? 'Best-Effort'
+                          : v.mode.charAt(0).toUpperCase() + v.mode.slice(1)}
+                      </span>
                       {' · '}
                       <span className="font-mono tabular-nums">{v.metrics?.total_gaps ?? 0} gaps</span>
                       {' · '}
                       <span className="font-mono tabular-nums">{v.metrics?.solve_seconds ?? 0}s</span>
+                      {v.metrics?.partial && (
+                        <span className="text-amber-700 font-medium">
+                          {' · '}
+                          {v.metrics.unscheduled_hours ?? 0}h unscheduled
+                        </span>
+                      )}
                     </td>
                     <td className="px-4 py-3">
                       <button

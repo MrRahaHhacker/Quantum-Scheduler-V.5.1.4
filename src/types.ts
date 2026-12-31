@@ -128,22 +128,70 @@ export interface WorkloadEntry {
   faculty_id: string;
   faculty_name: string;
   weekly_hours: number;
+  effective_capacity?: number;
+  custom_timing?: boolean;
+  faculty_type?: 'Regular' | 'Visiting';
+}
+
+export interface SolverDiagnostic {
+  severity: 'error' | 'warning' | 'info';
+  category: string;
+  title: string;
+  reason: string;
+  suggestion: string;
+}
+
+export interface SharedSubjectDistribution {
+  subject_id: string;
+  subject_name: string;
+  total_batches: number;
+  total_hours: number;
+  faculty_breakdown: {
+    faculty_id: string;
+    faculty_name: string;
+    batches: number;
+    courses: string[];
+    hours: number;
+    weekly_total: number;
+    effective_capacity: number;
+  }[];
+}
+
+export interface VersionMetrics {
+  status?: string;
+  requested_mode?: 'compact' | 'flexible';
+  effective_mode?: 'compact' | 'flexible' | 'best_effort';
+  fallback_used?: boolean;
+  relaxed?: boolean;
+  partial?: boolean;
+  unscheduled_hours?: number;
+  unscheduled_sessions?: {
+    course_id: string;
+    subject_id: string;
+    subject_name: string;
+    missing_lecture_hours: number;
+    missing_lab2h_blocks: number;
+    missing_lab1h_blocks: number;
+    missing_total_hours: number;
+    reason: string;
+    suggestion: string;
+  }[];
+  diagnostics?: SolverDiagnostic[];
+  shared_subject_distribution?: SharedSubjectDistribution[];
+  solve_seconds?: number;
+  max_faculty_day?: number;
+  max_course_day?: number;
+  total_gaps?: number;
+  total_sessions?: number;
 }
 
 export interface VersionSummary {
   id: number;
   label: string;
   status: 'Draft' | 'Published';
-  mode: 'compact' | 'flexible';
+  mode: 'compact' | 'flexible' | 'best_effort';
   created_at: string | null;
-  metrics: {
-    status?: string;
-    solve_seconds?: number;
-    max_faculty_day?: number;
-    max_course_day?: number;
-    total_gaps?: number;
-    total_sessions?: number;
-  };
+  metrics: VersionMetrics;
   workload_report: WorkloadEntry[];
 }
 

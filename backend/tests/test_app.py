@@ -116,3 +116,69 @@ def test_excel_export_preserves_exact_legacy_colors():
     assert ws["B2"].fill.start_color.rgb.endswith("BDD7EE")
     assert ws["B4"].fill.start_color.rgb.endswith("FFFF00")
     assert ws["C5"].fill.start_color.rgb.endswith("C0C0C0")
+
+
+def test_shared_subject_balances_equally_with_one_teacher_per_batch():
+    import threading
+    from backend.solver import solve_timetable_ortools
+
+    entities = {
+        "courses": [
+            {"course_id": "C1", "course_name": "Div A"},
+            {"course_id": "C2", "course_name": "Div B"},
+            {"course_id": "C3", "course_name": "Div C"},
+            {"course_id": "C4", "course_name": "Div D"},
+        ],
+        "subjects": [
+            {"course_id": f"C{i}", "subject_id": "OS", "subject_name": "Operating System", "lecture_hours": 2, "lab_hours": 0}
+            for i in range(1, 5)
+        ],
+        "faculty": [
+            {"faculty_id": "F1", "faculty_name": "Prof One", "subjects": "OS"},
+            {"faculty_id": "F2", "faculty_name": "Prof Two", "subjects": "OS"},
+        ],
+        "rooms": [{"room_id": f"R{i}", "capacity": 40, "course_id": f"C{i}"} for i in range(1, 5)],
+        "labs": [],
+    }
+    res = solve_timetable_ortools(entities, DEFAULT_SETTINGS, "compact", lambda _m: None, threading.Event())
+    assert res["success"] is True
+
+    # Each batch must have exactly 1 fixed teacher
+    per_batch = {}
+    for a in res["assignments"]:
+        per_batch.setdefault(a["course_id"], set()).add(a["faculty_id"])
+    assert all(len(fset) == 1 for fset in per_batch.values())
+
+    # Equal 2-batch (4 hr) division across F1 and F2
+    dist = res["metrics"]["shared_subject_distribution"][0]
+    counts = {b["faculty_id"]: b["batches"] for b in dist["faculty_breakdown"]}
+    assert counts == {"F1": 2, "F2": 2}
+
+
+def test_solver_continues_best_effort_and_diagnoses_missing_faculty():
+    import threading
+    from backend.solver import solve_timetable_ortools
+
+    entities = {
+        "courses": [
+            {"course_id": "C1", "course_name": "Div A"},
+            {"course_id": "C2", "course_name": "Div B"},
+        ],
+        "subjects": [
+            {"course_id": "C1", "subject_id": "OS", "subject_name": "Operating System", "lecture_hours": 2, "lab_hours": 0},
+            {"course_id": "C2", "subject_id": "AI", "subject_name": "Artificial Intelligence", "lecture_hours": 2, "lab_hours": 0},
+        ],
+        "faculty": [
+            {"faculty_id": "F1", "faculty_name": "Prof One", "subjects": "OS"},
+        ],
+        "rooms": [{"room_id": "R1", "capacity": 40, "course_id": ""}],
+        "labs": [],
+    }
+    res = solve_timetable_ortools(entities, DEFAULT_SETTINGS, "compact", lambda _m: None, threading.Event())
+    assert res["success"] is True
+    assert res["metrics"]["effective_mode"] == "best_effort"
+    assert res["metrics"]["partial"] is True
+    assert res["metrics"]["unscheduled_hours"] == 2
+    assert any(a["subject_id"] == "OS" for a in res["assignments"])
+    assert any(d["category"] == "missing_faculty" for d in res["metrics"]["diagnostics"])
+

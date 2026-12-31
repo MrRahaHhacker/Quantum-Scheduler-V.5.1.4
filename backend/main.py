@@ -77,7 +77,13 @@ class SolverJob:
         self.logs.append(msg)
         self.log_queue.put({"type": "log", "message": msg})
 
-    def finish(self, status_val: str, version_id: Optional[int] = None, error: str = "") -> None:
+    def finish(
+        self,
+        status_val: str,
+        version_id: Optional[int] = None,
+        error: str = "",
+        metrics: Optional[Dict[str, Any]] = None,
+    ) -> None:
         self.status = status_val
         self.version_id = version_id
         self.error = error
@@ -86,6 +92,7 @@ class SolverJob:
             "status": status_val,
             "version_id": version_id,
             "error": error,
+            "metrics": metrics or {},
         })
         self.log_queue.put(None)
 
@@ -579,19 +586,27 @@ def _run_solver_job(job: SolverJob, entities: Dict[str, Any], settings: Dict[str
             job.finish("cancelled", error=result["error"])
             return
         if not result["success"]:
-            job.finish("failed", error=result["error"])
+            job.finish("failed", error=result["error"], metrics=result.get("metrics"))
             return
+
+        metrics = result.get("metrics") or {}
+        effective_mode = metrics.get("effective_mode", job.mode)
 
         with SessionLocal() as db:
             count = db.query(TimetableVersion).count()
-            label = job.label or f"Schedule #{count + 1} ({job.mode.title()})"
+            mode_tag = (
+                "Best-Effort"
+                if effective_mode == "best_effort"
+                else effective_mode.title()
+            )
+            label = job.label or f"Schedule #{count + 1} ({mode_tag})"
             ver = TimetableVersion(
                 label=label,
                 status="Draft",
-                mode=job.mode,
+                mode=effective_mode,
                 settings_snapshot_json=json.dumps(settings),
                 workload_report_json=json.dumps(result["workload_report"]),
-                metrics_json=json.dumps(result["metrics"]),
+                metrics_json=json.dumps(metrics),
                 entities_snapshot_json=json.dumps(entities),
                 solver_logs="\n".join(job.logs),
             )
@@ -603,7 +618,7 @@ def _run_solver_job(job: SolverJob, entities: Dict[str, Any], settings: Dict[str
             version_id = ver.id
 
         job.emit_log(f"Saved snapshot '{label}' (ID #{version_id}).")
-        job.finish("completed", version_id=version_id)
+        job.finish("completed", version_id=version_id, metrics=metrics)
     except Exception as exc:
         job.emit_log(f"Unexpected solver error: {exc}")
         job.finish("failed", error=str(exc))

@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Play, Square, AlertTriangle, CheckCircle2, XCircle } from 'lucide-react';
 import { api } from '../api';
-import type { PrecheckResult } from '../types';
+import type { PrecheckResult, VersionMetrics } from '../types';
+import { SolverDiagnosticsPanel } from './SolverDiagnosticsPanel';
 
 interface GeneratorViewProps {
   precheck: PrecheckResult | null;
@@ -22,6 +23,7 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
   const [logHeight, setLogHeight] = useState(288);
   const [resultState, setResultState] = useState<'idle' | 'completed' | 'failed' | 'cancelled'>('idle');
   const [createdVersionId, setCreatedVersionId] = useState<number | null>(null);
+  const [lastMetrics, setLastMetrics] = useState<VersionMetrics | null>(null);
 
   const esRef = useRef<EventSource | null>(null);
   const logBoxRef = useRef<HTMLPreElement | null>(null);
@@ -42,6 +44,7 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
     setRunning(true);
     setResultState('idle');
     setCreatedVersionId(null);
+    setLastMetrics(null);
     setLogs([`Starting OR-Tools solver in '${mode}' mode...`]);
     try {
       const { job_id } = await api.startSolver(mode, label.trim());
@@ -59,10 +62,26 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
             esRef.current = null;
             setRunning(false);
             setJobId(null);
+            if (data.metrics) {
+              setLastMetrics(data.metrics as VersionMetrics);
+            }
             if (data.status === 'completed' && data.version_id) {
               setResultState('completed');
               setCreatedVersionId(data.version_id);
-              notify('Timetable generated and saved as a new Draft version.', 'success');
+              const m = data.metrics as VersionMetrics | undefined;
+              if (m?.partial) {
+                notify(
+                  `Best-effort timetable saved (Version #${data.version_id}) — ${m.unscheduled_hours ?? 0} hr(s) left out. See diagnostics below.`,
+                  'info'
+                );
+              } else if (m?.fallback_used || m?.relaxed) {
+                notify(
+                  `Timetable saved (Version #${data.version_id}) using automatic fallback. Review diagnostics below.`,
+                  'info'
+                );
+              } else {
+                notify('Timetable generated and saved as a new Draft version.', 'success');
+              }
             } else if (data.status === 'cancelled') {
               setResultState('cancelled');
               notify('Generation cancelled.', 'info');
@@ -212,21 +231,52 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
         </div>
 
         {resultState === 'completed' && createdVersionId && (
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-lg bg-emerald-50 border border-emerald-200">
-            <div className="flex items-center gap-2 text-sm font-semibold text-emerald-900">
-              <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-              <span>Generation completed and saved as Version #{createdVersionId}.</span>
+          <div
+            className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-lg border ${
+              lastMetrics?.partial || lastMetrics?.relaxed || lastMetrics?.fallback_used
+                ? 'bg-amber-50 border-amber-200'
+                : 'bg-emerald-50 border-emerald-200'
+            }`}
+          >
+            <div
+              className={`flex items-center gap-2 text-sm font-semibold ${
+                lastMetrics?.partial || lastMetrics?.relaxed || lastMetrics?.fallback_used
+                  ? 'text-amber-950'
+                  : 'text-emerald-900'
+              }`}
+            >
+              {lastMetrics?.partial || lastMetrics?.relaxed || lastMetrics?.fallback_used ? (
+                <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+              )}
+              <span>
+                {lastMetrics?.partial
+                  ? `Best-effort timetable saved as Version #${createdVersionId} (${lastMetrics.unscheduled_hours ?? 0} hr unscheduled — see root causes below).`
+                  : lastMetrics?.relaxed
+                    ? `Timetable saved as Version #${createdVersionId} with relaxed policy limit(s) — see details below.`
+                    : lastMetrics?.fallback_used
+                      ? `Compact was infeasible — automatically generated Flexible timetable as Version #${createdVersionId}.`
+                      : `Generation completed and saved as Version #${createdVersionId}.`}
+              </span>
             </div>
             <button
               type="button"
               onClick={() => onVersionCreated(createdVersionId)}
-              className="px-4 py-2 bg-emerald-700 text-white text-xs font-semibold rounded-lg hover:bg-emerald-800 whitespace-nowrap shrink-0 cursor-pointer"
+              className={`px-4 py-2 text-white text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer ${
+                lastMetrics?.partial || lastMetrics?.relaxed || lastMetrics?.fallback_used
+                  ? 'bg-amber-700 hover:bg-amber-800'
+                  : 'bg-emerald-700 hover:bg-emerald-800'
+              }`}
             >
               Preview & Export Excel
             </button>
           </div>
         )}
       </div>
+
+      {/* Actionable Root-Cause Diagnostics & Multi-Teacher Load Division */}
+      <SolverDiagnosticsPanel metrics={lastMetrics} />
 
       {/* Resizable Streaming Console */}
       <div className="bg-slate-950 border border-slate-800 rounded-xl overflow-hidden">

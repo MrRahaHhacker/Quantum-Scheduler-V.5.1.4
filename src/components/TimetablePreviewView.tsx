@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Download, GripVertical, AlertTriangle, XCircle, X, ArrowLeftRight } from 'lucide-react';
 import { api } from '../api';
 import type { MovePreviewResult, VersionDetail, VersionSummary } from '../types';
+import { SolverDiagnosticsPanel } from './SolverDiagnosticsPanel';
 
 interface TimetablePreviewViewProps {
   versions: VersionSummary[];
@@ -435,6 +436,8 @@ export const TimetablePreviewView: React.FC<TimetablePreviewViewProps> = ({
         </div>
         <span className="text-slate-500">All manual changes update Excel exports automatically.</span>
       </div>
+
+      {detail && <SolverDiagnosticsPanel metrics={detail.metrics} />}
 
       {/* Conflict / Warning Popup Modal */}
       {pendingMove && (
