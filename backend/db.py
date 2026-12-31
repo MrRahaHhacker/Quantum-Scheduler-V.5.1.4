@@ -61,6 +61,8 @@ DEFAULT_SETTINGS = {
     "max_classes_per_week_faculty": 25,
     "max_lab_hours_per_day_course": 3,
     "max_daily_lectures_per_subject": 1,
+    "max_gap_hours_per_day_course": 1,
+    "min_classes_per_day_course": 1,
 }
 
 
@@ -90,6 +92,8 @@ class AppSettings(Base):
     max_classes_per_week_faculty = Column(Integer, nullable=False, default=25)
     max_lab_hours_per_day_course = Column(Integer, nullable=False, default=3)
     max_daily_lectures_per_subject = Column(Integer, nullable=False, default=1)
+    max_gap_hours_per_day_course = Column(Integer, nullable=False, default=1)
+    min_classes_per_day_course = Column(Integer, nullable=False, default=1)
     updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
 
     def to_dict(self) -> dict:
@@ -103,6 +107,8 @@ class AppSettings(Base):
             "max_classes_per_week_faculty": self.max_classes_per_week_faculty,
             "max_lab_hours_per_day_course": self.max_lab_hours_per_day_course,
             "max_daily_lectures_per_subject": self.max_daily_lectures_per_subject,
+            "max_gap_hours_per_day_course": self.max_gap_hours_per_day_course,
+            "min_classes_per_day_course": self.min_classes_per_day_course,
         }
 
 
@@ -126,6 +132,7 @@ class Subject(Base):
     lab_hours = Column(Integer, nullable=False, default=0)
     is_elective = Column(String(8), nullable=False, default="N")
     elective_group = Column(String(64), nullable=False, default="")
+    is_core = Column(String(8), nullable=False, default="N")
 
     course = relationship("Course", back_populates="subjects")
 
@@ -204,9 +211,23 @@ def get_db():
 
 def init_db():
     Base.metadata.create_all(bind=engine)
-    # Lightweight additive migration for pre-existing SQLite DBs created before availability_json
+    # Lightweight additive migrations for pre-existing SQLite DBs
     if DATABASE_URL.startswith("sqlite"):
         with engine.begin() as conn:
-            cols = [row[1] for row in conn.exec_driver_sql("PRAGMA table_info(faculty)").fetchall()]
-            if cols and "availability_json" not in cols:
+            fac_cols = [row[1] for row in conn.exec_driver_sql("PRAGMA table_info(faculty)").fetchall()]
+            if fac_cols and "availability_json" not in fac_cols:
                 conn.exec_driver_sql("ALTER TABLE faculty ADD COLUMN availability_json TEXT DEFAULT ''")
+
+            sub_cols = [row[1] for row in conn.exec_driver_sql("PRAGMA table_info(subjects)").fetchall()]
+            if sub_cols and "is_core" not in sub_cols:
+                conn.exec_driver_sql("ALTER TABLE subjects ADD COLUMN is_core VARCHAR(8) NOT NULL DEFAULT 'N'")
+
+            set_cols = [row[1] for row in conn.exec_driver_sql("PRAGMA table_info(settings)").fetchall()]
+            if set_cols and "max_gap_hours_per_day_course" not in set_cols:
+                conn.exec_driver_sql(
+                    "ALTER TABLE settings ADD COLUMN max_gap_hours_per_day_course INTEGER NOT NULL DEFAULT 1"
+                )
+            if set_cols and "min_classes_per_day_course" not in set_cols:
+                conn.exec_driver_sql(
+                    "ALTER TABLE settings ADD COLUMN min_classes_per_day_course INTEGER NOT NULL DEFAULT 1"
+                )

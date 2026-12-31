@@ -16,6 +16,39 @@ from .db import AdminAccount, get_db
 _EPHEMERAL_SECRET = secrets.token_bytes(32)
 TOKEN_TTL_SECONDS = 60 * 60 * 24  # 24 hours
 
+# Lightweight in-memory login failure limiter (per client IP)
+_FAILED_LOGINS: dict = {}
+_MAX_FAILED_ATTEMPTS = 5
+_LOCKOUT_SECONDS = 60
+
+
+def check_login_rate_limit(client_ip: str) -> None:
+    now = time.time()
+    rec = _FAILED_LOGINS.get(client_ip)
+    if not rec:
+        return
+    attempts, locked_until = rec
+    if locked_until > now:
+        wait_s = int(locked_until - now) + 1
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Too many failed login attempts. Try again in {wait_s}s.",
+        )
+    if attempts >= _MAX_FAILED_ATTEMPTS:
+        _FAILED_LOGINS.pop(client_ip, None)
+
+
+def record_login_failure(client_ip: str) -> None:
+    now = time.time()
+    attempts, _ = _FAILED_LOGINS.get(client_ip, (0, 0.0))
+    attempts += 1
+    locked_until = now + _LOCKOUT_SECONDS if attempts >= _MAX_FAILED_ATTEMPTS else 0.0
+    _FAILED_LOGINS[client_ip] = (attempts, locked_until)
+
+
+def clear_login_failures(client_ip: str) -> None:
+    _FAILED_LOGINS.pop(client_ip, None)
+
 
 def _get_signing_key() -> bytes:
     env_secret = os.environ.get("SESSION_SECRET", "").strip()
@@ -105,10 +138,14 @@ def extract_bearer_token(request: Request) -> Optional[str]:
     auth_header = request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer "):
         return auth_header[7:].strip()
-    # Allow token query param strictly for SSE EventSource and download links where headers aren't supported
-    qp_token = request.query_params.get("token", "").strip()
-    if qp_token:
-        return qp_token
+    # Allow token query param strictly for browser-initiated GET SSE & Excel download links
+    path = request.url.path or ""
+    if request.method == "GET" and (
+        path.startswith("/api/solver/stream/") or path.endswith(("/export/course", "/export/faculty", "/export/lab"))
+    ):
+        qp_token = request.query_params.get("token", "").strip()
+        if qp_token:
+            return qp_token
     return None
 
 

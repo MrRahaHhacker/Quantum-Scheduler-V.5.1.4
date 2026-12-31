@@ -44,6 +44,8 @@ export interface AppSettings {
   max_classes_per_week_faculty: number;
   max_lab_hours_per_day_course: number;
   max_daily_lectures_per_subject: number;
+  max_gap_hours_per_day_course: number;
+  min_classes_per_day_course: number;
 }
 
 export interface CourseRow {
@@ -59,6 +61,7 @@ export interface SubjectRow {
   lab_hours: number;
   is_elective: string;
   elective_group: string;
+  is_core?: string;
 }
 
 export interface FacultyRow {

@@ -320,13 +320,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaved, notify }) =
       {/* Workload Rules */}
       <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
         <h3 className="text-base font-semibold text-slate-900">Workload & Solver Limits</h3>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {[
-            { key: 'max_classes_per_day_faculty', label: 'Max Classes/Day (Faculty)', min: 1, max: 12 },
-            { key: 'max_classes_per_week_faculty', label: 'Max Classes/Week (Faculty)', min: 1, max: 60 },
-            { key: 'max_lab_hours_per_day_course', label: 'Max Lab Hrs/Day (Course)', min: 0, max: 10 },
-            { key: 'max_daily_lectures_per_subject', label: 'Max Daily Lec/Subject', min: 1, max: 6 },
-            { key: 'solver_time_limit', label: 'Solver Limit (seconds)', min: 10, max: 600 },
+            { key: 'max_classes_per_day_faculty', label: 'Max Classes/Day (Faculty)', min: 1, max: 12, hint: 'Daily teaching limit' },
+            { key: 'max_classes_per_week_faculty', label: 'Max Classes/Week (Faculty)', min: 1, max: 60, hint: 'Weekly teaching limit' },
+            { key: 'max_lab_hours_per_day_course', label: 'Max Lab Hrs/Day (Course)', min: 0, max: 10, hint: 'Daily lab limit per batch' },
+            { key: 'max_daily_lectures_per_subject', label: 'Max Daily Lec/Subject', min: 1, max: 6, hint: 'Max same-subject lectures/day' },
+            { key: 'max_gap_hours_per_day_course', label: 'Max Gap Hrs/Day (Course)', min: 0, max: 6, hint: '0 = zero gaps (Flexible mode)' },
+            { key: 'min_classes_per_day_course', label: 'Min Classes/Day (Course)', min: 0, max: 6, hint: '1 prevents completely blank days' },
+            { key: 'solver_time_limit', label: 'Solver Limit (seconds)', min: 10, max: 600, hint: 'Auto-stops after 30s if optimal' },
           ].map((field) => (
             <div key={field.key}>
               <label className="block text-xs font-medium text-slate-700 mb-1.5">{field.label}</label>
@@ -334,15 +336,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onSaved, notify }) =
                 type="number"
                 min={field.min}
                 max={field.max}
-                value={settings[field.key as keyof AppSettings] as number}
-                onChange={(e) =>
+                value={(settings[field.key as keyof AppSettings] as number | undefined) ?? field.min}
+                onChange={(e) => {
+                  const parsed = parseInt(e.target.value, 10);
+                  const val = Number.isNaN(parsed) ? field.min : Math.max(field.min, Math.min(field.max, parsed));
                   setSettings({
                     ...settings,
-                    [field.key]: parseInt(e.target.value, 10) || field.min,
-                  })
-                }
+                    [field.key]: val,
+                  });
+                }}
                 className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
+              <p className="text-[11px] text-slate-500 mt-1">{field.hint}</p>
             </div>
           ))}
         </div>

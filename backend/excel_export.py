@@ -36,6 +36,14 @@ def sanitize_sheet_name(name: str, used: set) -> str:
     return candidate
 
 
+def _safe_excel_text(value: Any) -> str:
+    """Prefix values starting with spreadsheet formula triggers so Excel treats them as literal text."""
+    text = str(value if value is not None else "")
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
+
+
 def build_row_timeline(settings: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Interleave teaching slots and named breaks in chronological order."""
     slots = settings.get("slots", [])
@@ -153,22 +161,22 @@ def generate_excel_bytes(
             type_tag = "Lab" if "Lab" in a["session_type"] else "Lecture"
 
             if kind == "course":
-                entry = f"{sub_name}\n({fac_name})\n@{a['location_id']} [{type_tag}]"
+                entry = _safe_excel_text(f"{sub_name}\n({fac_name})\n@{a['location_id']} [{type_tag}]")
             elif kind == "faculty":
-                entry = f"{sub_name}\n({course_name})\n@{a['location_id']} [{type_tag}]"
+                entry = _safe_excel_text(f"{sub_name}\n({course_name})\n@{a['location_id']} [{type_tag}]")
             else:
-                entry = f"{sub_name}\n({course_name})\n- {fac_name} - [Lab]"
+                entry = _safe_excel_text(f"{sub_name}\n({course_name})\n- {fac_name} - [Lab]")
 
             for offset in range(int(a.get("duration", 1))):
                 grid[(a["slot_index"] + offset, a["day_index"])] = entry
 
         for row_item in timeline:
             if row_item["kind"] == "break":
-                break_label = row_item["name"]
-                ws.append([row_item["label"]] + [break_label for _ in active_days])
+                break_label = _safe_excel_text(row_item["name"])
+                ws.append([_safe_excel_text(row_item["label"])] + [break_label for _ in active_days])
             else:
                 s_idx = row_item["slot_index"]
-                ws.append([row_item["label"]] + [grid.get((s_idx, d_idx), "") for d_idx in range(len(active_days))])
+                ws.append([_safe_excel_text(row_item["label"])] + [grid.get((s_idx, d_idx), "") for d_idx in range(len(active_days))])
 
         _apply_formatting(ws)
 

@@ -10,6 +10,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  Sun,
 } from 'lucide-react';
 import { api } from '../api';
 import type { AppSettings, CsvPreviewResult, FacultyAvailability, FacultyRow, TableName } from '../types';
@@ -50,6 +51,7 @@ const TABLE_SCHEMAS: Record<TableName, FieldDef[]> = {
     { key: 'lab_hours', label: 'Lab Hrs', type: 'number', required: true },
     { key: 'is_elective', label: 'Elective (Y/N)', type: 'text', placeholder: 'N' },
     { key: 'elective_group', label: 'Elective Group', type: 'text', placeholder: '' },
+    { key: 'is_core', label: 'Core Morning (Y/N)', type: 'text', placeholder: 'N' },
   ],
   faculty: [
     { key: 'faculty_id', label: 'Faculty ID', type: 'text', isPk: true, required: true, placeholder: 'AK' },
@@ -140,6 +142,23 @@ export const DataTablesView: React.FC<DataTablesViewProps> = ({ onDataChanged, n
     return parts.join(' · ');
   };
 
+  const handleToggleCore = async (row: Record<string, unknown>) => {
+    const nextCore = String(row.is_core || 'N').toUpperCase() === 'Y' ? 'N' : 'Y';
+    try {
+      const res = await api.updateRow('subjects', { ...row, is_core: nextCore });
+      setRows(res.rows);
+      onDataChanged();
+      notify(
+        nextCore === 'Y'
+          ? `${String(row.subject_name)} (${String(row.course_id)}) prioritized for morning slots.`
+          : `${String(row.subject_name)} (${String(row.course_id)}) set to normal slot timing.`,
+        'success'
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to update subject.', 'error');
+    }
+  };
+
   const filteredRows = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return rows;
@@ -149,7 +168,14 @@ export const DataTablesView: React.FC<DataTablesViewProps> = ({ onDataChanged, n
   const openCreate = () => {
     const initial: Record<string, string> = {};
     for (const f of schema) {
-      initial[f.key] = f.type === 'number' ? (f.key === 'capacity' ? '40' : '0') : f.key === 'is_elective' ? 'N' : '';
+      initial[f.key] =
+        f.type === 'number'
+          ? f.key === 'capacity'
+            ? '40'
+            : '0'
+          : f.key === 'is_elective' || f.key === 'is_core'
+            ? 'N'
+            : '';
     }
     setFormValues(initial);
     setEditorMode('create');
@@ -353,7 +379,23 @@ export const DataTablesView: React.FC<DataTablesViewProps> = ({ onDataChanged, n
                               : 'text-sm'
                         }`}
                       >
-                        {String(row[f.key] ?? '')}
+                        {activeTab === 'subjects' && f.key === 'is_core' ? (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleCore(row)}
+                            title="Prioritize this subject in morning slots"
+                            className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded border transition-colors whitespace-nowrap cursor-pointer ${
+                              String(row.is_core || 'N').toUpperCase() === 'Y'
+                                ? 'bg-amber-50 text-amber-800 border-amber-300'
+                                : 'bg-white text-slate-500 border-slate-200 hover:bg-slate-50'
+                            }`}
+                          >
+                            <Sun className="w-3 h-3" />
+                            <span>{String(row.is_core || 'N').toUpperCase() === 'Y' ? 'Morning' : 'Normal'}</span>
+                          </button>
+                        ) : (
+                          String(row[f.key] ?? '')
+                        )}
                       </td>
                     ))}
                     {activeTab === 'faculty' && (

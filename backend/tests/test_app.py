@@ -182,3 +182,39 @@ def test_solver_continues_best_effort_and_diagnoses_missing_faculty():
     assert any(a["subject_id"] == "OS" for a in res["assignments"])
     assert any(d["category"] == "missing_faculty" for d in res["metrics"]["diagnostics"])
 
+
+def test_no_blank_days_core_morning_and_max_gap():
+    import threading
+    from backend.solver import solve_timetable_ortools
+
+    settings = {
+        **DEFAULT_SETTINGS,
+        "working_days": ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"],
+        "saturday_mode": "Off",
+        "min_classes_per_day_course": 1,
+        "max_gap_hours_per_day_course": 0,
+    }
+    entities = {
+        "courses": [{"course_id": "FY-A", "course_name": "FY Div A"}],
+        "subjects": [
+            {"course_id": "FY-A", "subject_id": "DM", "subject_name": "Discrete Maths", "lecture_hours": 3, "lab_hours": 0, "is_core": "Y"},
+            {"course_id": "FY-A", "subject_id": "ITE", "subject_name": "IT Essentials", "lecture_hours": 2, "lab_hours": 0, "is_core": "N"},
+        ],
+        "faculty": [
+            {"faculty_id": "F1", "faculty_name": "Prof One", "subjects": "DM, ITE"},
+        ],
+        "rooms": [{"room_id": "R1", "capacity": 40, "course_id": "FY-A"}],
+        "labs": [],
+    }
+    res = solve_timetable_ortools(entities, settings, "flexible", lambda _m: None, threading.Event())
+    assert res["success"] is True
+    # Every working day (0..4) must have at least 1 class (no blank day!)
+    active_days_used = {a["day_index"] for a in res["assignments"]}
+    assert active_days_used == {0, 1, 2, 3, 4}
+    # Zero gaps enforced
+    assert res["metrics"]["total_gaps"] == 0
+    # Core subject (DM) scheduled in morning slots
+    dm_slots = [a["slot_index"] for a in res["assignments"] if a["subject_id"] == "DM"]
+    assert all(s < 4 for s in dm_slots)
+
+

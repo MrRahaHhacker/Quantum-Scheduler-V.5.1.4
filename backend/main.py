@@ -15,11 +15,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from .auth import (
+    check_login_rate_limit,
+    clear_login_failures,
     create_session_token,
     get_env_admin_password,
     hash_password,
     is_admin_configured,
     is_auth_enabled,
+    record_login_failure,
     require_admin,
     verify_admin_credentials,
 )
@@ -161,6 +164,8 @@ class SettingsPayload(BaseModel):
     max_classes_per_week_faculty: int = Field(25, ge=1, le=60)
     max_lab_hours_per_day_course: int = Field(3, ge=0, le=10)
     max_daily_lectures_per_subject: int = Field(1, ge=1, le=6)
+    max_gap_hours_per_day_course: int = Field(1, ge=0, le=6)
+    min_classes_per_day_course: int = Field(1, ge=0, le=6)
 
 
 class SolverStartPayload(BaseModel):
@@ -241,17 +246,21 @@ def auth_setup(body: AuthPasswordPayload, db: Session = Depends(get_db)):
 
 
 @app.post("/api/auth/login")
-def auth_login(body: AuthPasswordPayload, db: Session = Depends(get_db)):
+def auth_login(body: AuthPasswordPayload, request: Request, db: Session = Depends(get_db)):
     if not is_admin_configured(db):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Admin password has not been set up yet.",
         )
+    client_ip = request.client.host if request.client else "unknown"
+    check_login_rate_limit(client_ip)
     if not verify_admin_credentials(db, body.password):
+        record_login_failure(client_ip)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid admin password.",
         )
+    clear_login_failures(client_ip)
     token = create_session_token("admin")
     return {"token": token, "username": "admin"}
 
@@ -305,6 +314,7 @@ def create_row(table_name: str, payload: Dict[str, Any], db: Session = Depends(g
                 lab_hours=max(0, int(payload.get("lab_hours", 0))),
                 is_elective=str(payload.get("is_elective", "N")).strip().upper() or "N",
                 elective_group=str(payload.get("elective_group", "")).strip(),
+                is_core="Y" if str(payload.get("is_core", "N")).strip().upper() == "Y" else "N",
             ))
 
         elif table == "faculty":
@@ -372,6 +382,7 @@ def update_row(table_name: str, payload: Dict[str, Any], db: Session = Depends(g
             row.lab_hours = max(0, int(payload.get("lab_hours", row.lab_hours)))
             row.is_elective = str(payload.get("is_elective", row.is_elective)).strip().upper() or "N"
             row.elective_group = str(payload.get("elective_group", row.elective_group)).strip()
+            row.is_core = "Y" if str(payload.get("is_core", getattr(row, "is_core", "N"))).strip().upper() == "Y" else "N"
 
         elif table == "faculty":
             fid = str(payload.get("faculty_id", "")).strip()
@@ -488,6 +499,16 @@ async def upload_csv(table_name: str, file: UploadFile = File(...), db: Session 
     }
     model = model_map[table]
     try:
+        saved_fac_avail = {}
+        saved_sub_core = {}
+        if table == "faculty":
+            saved_fac_avail = {f.faculty_id: f.availability_json for f in db.query(Faculty).all() if f.availability_json}
+        elif table == "subjects":
+            saved_sub_core = {
+                (s.course_id, s.subject_id): getattr(s, "is_core", "N") or "N"
+                for s in db.query(Subject).all()
+            }
+
         db.query(model).delete()
         rows_to_insert = parsed["valid_rows"]
         if table == "subjects":
@@ -498,7 +519,16 @@ async def upload_csv(table_name: str, file: UploadFile = File(...), db: Session 
                 parsed["warnings"].append(
                     f"Excluded {dropped} subject row(s) referencing courses not yet in Courses table."
                 )
+            has_core_col = b"is_core" in raw.splitlines()[0].lower() if raw else False
+            for r in filtered:
+                if not has_core_col and (r["course_id"], r["subject_id"]) in saved_sub_core:
+                    r["is_core"] = saved_sub_core[(r["course_id"], r["subject_id"])]
             rows_to_insert = filtered
+        elif table == "faculty":
+            for r in rows_to_insert:
+                if r["faculty_id"] in saved_fac_avail:
+                    r["availability_json"] = saved_fac_avail[r["faculty_id"]]
+
         for row in rows_to_insert:
             db.add(model(**row))
         db.commit()
@@ -576,6 +606,8 @@ def update_settings(body: SettingsPayload, db: Session = Depends(get_db)):
     s.max_classes_per_week_faculty = body.max_classes_per_week_faculty
     s.max_lab_hours_per_day_course = body.max_lab_hours_per_day_course
     s.max_daily_lectures_per_subject = body.max_daily_lectures_per_subject
+    s.max_gap_hours_per_day_course = body.max_gap_hours_per_day_course
+    s.min_classes_per_day_course = body.min_classes_per_day_course
     db.commit()
     db.refresh(s)
     return s.to_dict()
@@ -637,11 +669,21 @@ def _run_solver_job(job: SolverJob, entities: Dict[str, Any], settings: Dict[str
 
 @app.post("/api/solver/start", dependencies=[Depends(require_admin)])
 def start_solver(body: SolverStartPayload, db: Session = Depends(get_db)):
-    entities = load_entities_dict(db)
-    settings = get_or_create_settings(db).to_dict()
-    job_id = uuid.uuid4().hex[:12]
-    job = SolverJob(job_id=job_id, mode=body.mode, label=(body.label or "").strip())
     with _jobs_lock:
+        if any(j.status == "running" for j in _active_jobs.values()):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A timetable generation job is already running. Wait for it to finish or cancel it first.",
+            )
+        # Prune oldest completed jobs to prevent unbounded memory growth
+        finished_ids = [jid for jid, j in _active_jobs.items() if j.status != "running"]
+        while len(finished_ids) > 20:
+            _active_jobs.pop(finished_ids.pop(0), None)
+
+        entities = load_entities_dict(db)
+        settings = get_or_create_settings(db).to_dict()
+        job_id = uuid.uuid4().hex[:12]
+        job = SolverJob(job_id=job_id, mode=body.mode, label=(body.label or "").strip())
         _active_jobs[job_id] = job
 
     t = threading.Thread(target=_run_solver_job, args=(job, entities, settings), daemon=True)
@@ -995,7 +1037,10 @@ def update_version(version_id: int, body: VersionUpdatePayload, db: Session = De
     if not v:
         raise HTTPException(404, "Version not found.")
     if body.label is not None:
-        v.label = body.label.strip()
+        cleaned = body.label.strip()
+        if not cleaned:
+            raise HTTPException(400, "Version label cannot be empty.")
+        v.label = cleaned
     if body.status is not None:
         v.status = body.status
     db.commit()
@@ -1029,6 +1074,8 @@ def restore_version_settings(version_id: int, db: Session = Depends(get_db)):
     s.max_classes_per_week_faculty = int(snap.get("max_classes_per_week_faculty", 25))
     s.max_lab_hours_per_day_course = int(snap.get("max_lab_hours_per_day_course", 3))
     s.max_daily_lectures_per_subject = int(snap.get("max_daily_lectures_per_subject", 1))
+    s.max_gap_hours_per_day_course = int(snap.get("max_gap_hours_per_day_course", 1))
+    s.min_classes_per_day_course = int(snap.get("min_classes_per_day_course", 1))
     db.commit()
     return {"ok": True, "settings": s.to_dict()}
 

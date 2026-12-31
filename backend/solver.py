@@ -508,6 +508,17 @@ def _build_and_solve(
     max_fac_week = int(settings.get("max_classes_per_week_faculty", 25))
     max_lab_day_course = int(settings.get("max_lab_hours_per_day_course", 3))
     max_daily_lec_sub = int(settings.get("max_daily_lectures_per_subject", 1))
+    max_gap_day_course = max(0, int(settings.get("max_gap_hours_per_day_course", 1)))
+    min_classes_day_course = max(0, int(settings.get("min_classes_per_day_course", 1)))
+
+    core_subject_keys = {
+        (s["course_id"], s["subject_id"])
+        for s in subjects
+        if str(s.get("is_core", "N")).strip().upper() == "Y"
+    }
+    course_total_req = collections.defaultdict(int)
+    for s in subjects:
+        course_total_req[s["course_id"]] += int(s.get("lecture_hours", 0)) + int(s.get("lab_hours", 0))
 
     def max_slot_for_day(d: int) -> int:
         if sat_slot_limit > 0 and active_days[d] == "Saturday":
@@ -791,10 +802,19 @@ def _build_and_solve(
                 else:
                     model.Add(sum(v * d for v, d in items) <= max_fac_day)
 
-    log_fn("Step 3: Applying gap minimization & capacity-aware multi-teacher load balancing...")
+    log_fn(
+        "Step 3: Applying gap limit, no-blank-day rule, Core morning priority & load balancing..."
+    )
     gap_penalties = []
+    gap_day_over: Dict[Tuple[str, int], Any] = {}
+    empty_day_under: Dict[Tuple[str, int], Any] = {}
+    blank_day_terms = []
+    eligible_day_load_vars = []
+
     for c in courses:
         cid = c["course_id"]
+        tot_h = course_total_req.get(cid, 0)
+        target_min_day = min(min_classes_day_course, tot_h // num_days) if (num_days > 0 and tot_h >= num_days) else 0
         for day in range(num_days):
             day_cap = max_slot_for_day(day)
             occ_bools = [model.NewBoolVar(f"occ_{_safe_id(cid)}_{day}_{s}") for s in range(day_cap)]
@@ -806,10 +826,28 @@ def _build_and_solve(
                     model.Add(sum(occ) >= 1).OnlyEnforceIf(occ_bools[s])
                     model.Add(sum(occ) == 0).OnlyEnforceIf(occ_bools[s].Not())
 
+            # Prevent completely blank working days / enforce min classes per day
+            day_dur_items = course_day_dur.get((cid, day), [])
+            day_load_expr = sum(v * d for v, d in day_dur_items) if day_dur_items else 0
+            if target_min_day > 0:
+                if relaxed:
+                    under = model.NewIntVar(0, target_min_day, f"un_d_{_safe_id(cid)}_{day}")
+                    model.Add(day_load_expr + under >= target_min_day)
+                    empty_day_under[(cid, day)] = under
+                    blank_day_terms.append(under)
+                else:
+                    model.Add(day_load_expr >= target_min_day)
+
+            if tot_h >= num_days and day_dur_items:
+                dlv = model.NewIntVar(0, day_cap, f"dl_{_safe_id(cid)}_{day}")
+                model.Add(dlv == day_load_expr)
+                eligible_day_load_vars.append(dlv)
+
             if not relaxed and mode == "compact":
                 for s in range(day_cap - 1):
                     model.AddImplication(occ_bools[s + 1], occ_bools[s])
             else:
+                day_gaps = []
                 for s in range(1, day_cap - 1):
                     is_gap = model.NewBoolVar(f"gap_{_safe_id(cid)}_{day}_{s}")
                     before = model.NewBoolVar(f"cb_{_safe_id(cid)}_{day}_{s}")
@@ -821,6 +859,31 @@ def _build_and_solve(
                     model.AddBoolAnd([occ_bools[s].Not(), before, after]).OnlyEnforceIf(is_gap)
                     model.AddBoolOr([occ_bools[s], before.Not(), after.Not()]).OnlyEnforceIf(is_gap.Not())
                     gap_penalties.append(is_gap)
+                    day_gaps.append(is_gap)
+
+                # Enforce user-configured Max Gap Hours/Day (Course)
+                if day_gaps:
+                    if relaxed:
+                        gov = model.NewIntVar(0, len(day_gaps), f"ov_g_{_safe_id(cid)}_{day}")
+                        model.Add(sum(day_gaps) <= max_gap_day_course + gov)
+                        gap_day_over[(cid, day)] = gov
+                        overflow_terms.append(gov)
+                    else:
+                        model.Add(sum(day_gaps) <= max_gap_day_course)
+
+    # Core subject morning preference (soft — never breaks feasibility!)
+    core_morning_terms = []
+    if core_subject_keys:
+        for mapping in (lec_vars, lab1_vars, lab2_vars):
+            for key, var in mapping.items():
+                cid, sid, _fid, day, slot, _loc, _stype = key
+                if (cid, sid) not in core_subject_keys:
+                    continue
+                day_cap = max_slot_for_day(day)
+                morning_cutoff = max(1, (day_cap + 1) // 2)
+                weight = slot + (18 if slot >= morning_cutoff else 0)
+                if weight > 0:
+                    core_morning_terms.append(var * weight)
 
     # Capacity-aware equal division for subjects shared across 2+ teachers (1 fixed teacher per batch!)
     shared_sub_spread_vars = []
@@ -908,24 +971,36 @@ def _build_and_solve(
 
     max_f_load = model.NewIntVar(0, num_slots if relaxed else max_fac_day, "max_f_load")
     max_s_load = model.NewIntVar(0, num_slots, "max_s_load")
+    min_s_load = model.NewIntVar(0, num_slots, "min_s_load")
+    course_day_spread = model.NewIntVar(0, num_slots, "course_day_spread")
     total_gaps = model.NewIntVar(0, len(gap_penalties) if gap_penalties else 0, "total_gaps")
 
     for items in fac_day_dur.values():
         model.Add(sum(v * d for v, d in items) <= max_f_load)
     for items in course_day_dur.values():
         model.Add(sum(v * d for v, d in items) <= max_s_load)
+    if eligible_day_load_vars:
+        model.AddMinEquality(min_s_load, eligible_day_load_vars)
+        model.Add(course_day_spread == max_s_load - min_s_load)
+    else:
+        model.Add(min_s_load == 0)
+        model.Add(course_day_spread == 0)
     model.Add(total_gaps == (sum(gap_penalties) if gap_penalties else 0))
 
     obj_expr = (
         max_f_load * 5
         + max_s_load * 5
+        + course_day_spread * 6
         + total_gaps * 35
         + (sum(shared_sub_spread_vars) * 12 if shared_sub_spread_vars else 0)
         + shared_util_spread * 2
+        + (sum(core_morning_terms) if core_morning_terms else 0)
     )
     if relaxed:
         if unsched_terms:
             obj_expr = obj_expr + sum(unsched_terms) * 100000
+        if blank_day_terms:
+            obj_expr = obj_expr + sum(blank_day_terms) * 20000
         if overflow_terms:
             obj_expr = obj_expr + sum(overflow_terms) * 5000
 
@@ -1122,6 +1197,41 @@ def _build_and_solve(
                     "title": f"Multiple lectures scheduled for {sid} ({cid}) on {active_days[day]}",
                     "reason": f"Scheduled {needed} lectures on {active_days[day]} (limit {max_daily_lec_sub}).",
                     "suggestion": f"Raise 'Max Daily Lectures/Subject' to {needed} or add a working day.",
+                })
+        for (cid, day), under in empty_day_under.items():
+            val = int(solver.Value(under))
+            if val > 0:
+                target_min = min(min_classes_day_course, course_total_req.get(cid, 0) // num_days)
+                actual = max(0, target_min - val)
+                relaxed_diagnostics.append({
+                    "severity": "warning",
+                    "category": "relaxed_min_classes_day",
+                    "title": f"Low/blank day for {cid} on {active_days[day]}",
+                    "reason": (
+                        f"Only {actual} hr(s) could be scheduled on {active_days[day]} "
+                        f"(minimum target was {target_min} hr/day)."
+                    ),
+                    "suggestion": (
+                        "Check if faculty/room availability blocks that day, or lower "
+                        "'Min Classes/Day (Course)' in Settings."
+                    ),
+                })
+        for (cid, day), gov in gap_day_over.items():
+            val = int(solver.Value(gov))
+            if val > 0:
+                needed = max_gap_day_course + val
+                relaxed_diagnostics.append({
+                    "severity": "warning",
+                    "category": "relaxed_max_gap_day",
+                    "title": f"Extra gap needed for {cid} on {active_days[day]}",
+                    "reason": (
+                        f"Day required {needed} free gap slot(s), exceeding your "
+                        f"'Max Gap Hrs/Day' setting of {max_gap_day_course}."
+                    ),
+                    "suggestion": (
+                        f"Raise 'Max Gap Hrs/Day (Course)' to {needed} in Settings, or adjust "
+                        f"visiting faculty / break timings."
+                    ),
                 })
 
         for sub in subjects:

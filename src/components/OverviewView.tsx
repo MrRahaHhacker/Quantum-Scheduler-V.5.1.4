@@ -208,8 +208,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               <div>
                 <p className="text-sm font-semibold text-slate-900">{published.label}</p>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  {published.status} · {published.mode === 'compact' ? 'Compact' : 'Flexible'} ·{' '}
-                  {published.created_at ? new Date(published.created_at).toLocaleDateString() : ''}
+                  {published.status} ·{' '}
+                  {published.mode === 'best_effort'
+                    ? 'Best-Effort'
+                    : published.mode === 'compact'
+                      ? 'Compact'
+                      : 'Flexible'}{' '}
+                  · {published.created_at ? new Date(published.created_at).toLocaleDateString() : ''}
                 </p>
               </div>
               <div className="grid grid-cols-2 gap-3 pt-2 border-t border-slate-100 text-xs">

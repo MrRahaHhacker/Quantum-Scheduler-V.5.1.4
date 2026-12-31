@@ -131,6 +131,7 @@ def parse_and_validate_csv(table_name: str, raw_bytes: bytes) -> Dict[str, Any]:
                 "lab_hours": parse_non_neg_int(row.get("lab_hours", 0)),
                 "is_elective": (row.get("is_elective", "N") or "N").strip().upper() or "N",
                 "elective_group": (row.get("elective_group", "") or "").strip(),
+                "is_core": "Y" if (row.get("is_core", "N") or "N").strip().upper() == "Y" else "N",
             })
 
         elif table_name == "faculty":
@@ -219,6 +220,8 @@ def get_or_create_settings(db: Session) -> AppSettings:
             max_classes_per_week_faculty=DEFAULT_SETTINGS["max_classes_per_week_faculty"],
             max_lab_hours_per_day_course=DEFAULT_SETTINGS["max_lab_hours_per_day_course"],
             max_daily_lectures_per_subject=DEFAULT_SETTINGS["max_daily_lectures_per_subject"],
+            max_gap_hours_per_day_course=DEFAULT_SETTINGS["max_gap_hours_per_day_course"],
+            min_classes_per_day_course=DEFAULT_SETTINGS["min_classes_per_day_course"],
         )
         db.add(s)
         db.commit()
@@ -311,6 +314,7 @@ def load_entities_dict(db: Session) -> Dict[str, List[Dict[str, Any]]]:
             "lab_hours": s.lab_hours,
             "is_elective": s.is_elective,
             "elective_group": s.elective_group,
+            "is_core": getattr(s, "is_core", "N") or "N",
         }
         for s in db.query(Subject).order_by(Subject.course_id, Subject.subject_id).all()
     ]
