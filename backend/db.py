@@ -136,6 +136,8 @@ class Faculty(Base):
     faculty_id = Column(String(64), primary_key=True)
     faculty_name = Column(String(200), nullable=False)
     subjects = Column(Text, nullable=False, default="")
+    # JSON describing visiting/commuter availability; empty/null means default (all days & slots available)
+    availability_json = Column(Text, nullable=True, default="")
 
 
 class Room(Base):
@@ -202,3 +204,9 @@ def get_db():
 
 def init_db():
     Base.metadata.create_all(bind=engine)
+    # Lightweight additive migration for pre-existing SQLite DBs created before availability_json
+    if DATABASE_URL.startswith("sqlite"):
+        with engine.begin() as conn:
+            cols = [row[1] for row in conn.exec_driver_sql("PRAGMA table_info(faculty)").fetchall()]
+            if cols and "availability_json" not in cols:
+                conn.exec_driver_sql("ALTER TABLE faculty ADD COLUMN availability_json TEXT DEFAULT ''")

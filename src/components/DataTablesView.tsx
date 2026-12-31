@@ -9,9 +9,11 @@ import {
   X,
   AlertTriangle,
   CheckCircle2,
+  Clock,
 } from 'lucide-react';
 import { api } from '../api';
-import type { CsvPreviewResult, TableName } from '../types';
+import type { AppSettings, CsvPreviewResult, FacultyAvailability, FacultyRow, TableName } from '../types';
+import { FacultyAvailabilityModal } from './FacultyAvailabilityModal';
 
 interface DataTablesViewProps {
   onDataChanged: () => void;
@@ -83,6 +85,10 @@ export const DataTablesView: React.FC<DataTablesViewProps> = ({ onDataChanged, n
   const [csvPreview, setCsvPreview] = useState<CsvPreviewResult | null>(null);
   const [uploadingCsv, setUploadingCsv] = useState(false);
 
+  // Faculty availability editor
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [timingFaculty, setTimingFaculty] = useState<FacultyRow | null>(null);
+
   const schema = TABLE_SCHEMAS[activeTab];
 
   const loadRows = async (table: TableName) => {
@@ -100,8 +106,39 @@ export const DataTablesView: React.FC<DataTablesViewProps> = ({ onDataChanged, n
   useEffect(() => {
     setSearch('');
     loadRows(activeTab);
+    if (activeTab === 'faculty' && !settings) {
+      api.getSettings().then(setSettings).catch(() => {});
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab]);
+
+  const handleSaveAvailability = async (facultyId: string, availability: FacultyAvailability) => {
+    const res = await api.saveFacultyAvailability(facultyId, availability);
+    setRows(res.rows);
+    onDataChanged();
+    notify(
+      availability.mode === 'custom'
+        ? `Saved custom timing for ${facultyId}.`
+        : `Reset ${facultyId} to default timing.`,
+      'success'
+    );
+  };
+
+  const describeAvailability = (row: Record<string, unknown>): string => {
+    const a = row.availability as FacultyAvailability | undefined;
+    if (!a || a.mode !== 'custom') return 'Default (All slots)';
+    const parts: string[] = [a.faculty_type];
+    if (settings && settings.slots.length > 0) {
+      const startLabel = settings.slots[a.earliest_slot]?.label || `S${a.earliest_slot + 1}`;
+      const endIdx = a.latest_slot !== null && a.latest_slot !== undefined ? a.latest_slot : settings.slots.length - 1;
+      const endLabel = settings.slots[endIdx]?.label || `S${endIdx + 1}`;
+      parts.push(`${startLabel.split(' - ')[0]}–${endLabel.split(' - ')[1] || endLabel}`);
+    }
+    if (a.unavailable_days?.length) {
+      parts.push(`Off: ${a.unavailable_days.map((d) => d.slice(0, 3)).join(', ')}`);
+    }
+    return parts.join(' · ');
+  };
 
   const filteredRows = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -279,6 +316,11 @@ export const DataTablesView: React.FC<DataTablesViewProps> = ({ onDataChanged, n
                     {f.label}
                   </th>
                 ))}
+                {activeTab === 'faculty' && (
+                  <th className="px-4 py-2.5 text-left text-xs font-semibold text-slate-600 whitespace-nowrap">
+                    Availability
+                  </th>
+                )}
                 <th className="px-4 py-2.5 text-right text-xs font-semibold text-slate-600">Actions</th>
               </tr>
             </thead>
@@ -286,14 +328,14 @@ export const DataTablesView: React.FC<DataTablesViewProps> = ({ onDataChanged, n
               {loading ? (
                 [1, 2, 3, 4].map((i) => (
                   <tr key={i} className="animate-pulse">
-                    <td colSpan={schema.length + 1} className="px-4 py-3">
+                    <td colSpan={schema.length + (activeTab === 'faculty' ? 2 : 1)} className="px-4 py-3">
                       <div className="h-4 bg-slate-100 rounded w-full" />
                     </td>
                   </tr>
                 ))
               ) : filteredRows.length === 0 ? (
                 <tr>
-                  <td colSpan={schema.length + 1} className="px-4 py-10 text-center text-sm text-slate-500">
+                  <td colSpan={schema.length + (activeTab === 'faculty' ? 2 : 1)} className="px-4 py-10 text-center text-sm text-slate-500">
                     No {activeTab} found. Add a row or import a CSV file to get started.
                   </td>
                 </tr>
@@ -314,6 +356,29 @@ export const DataTablesView: React.FC<DataTablesViewProps> = ({ onDataChanged, n
                         {String(row[f.key] ?? '')}
                       </td>
                     ))}
+                    {activeTab === 'faculty' && (
+                      <td className="px-4 py-2.5 text-xs">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={
+                              (row.availability as FacultyAvailability | undefined)?.mode === 'custom'
+                                ? 'text-indigo-700 font-medium'
+                                : 'text-slate-500'
+                            }
+                          >
+                            {describeAvailability(row)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setTimingFaculty(row as unknown as FacultyRow)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-indigo-700 bg-indigo-50 rounded hover:bg-indigo-100 whitespace-nowrap cursor-pointer"
+                          >
+                            <Clock className="w-3 h-3" />
+                            <span>Set Timing</span>
+                          </button>
+                        </div>
+                      </td>
+                    )}
                     <td className="px-4 py-2.5 text-right whitespace-nowrap">
                       <button
                         type="button"
@@ -465,6 +530,16 @@ export const DataTablesView: React.FC<DataTablesViewProps> = ({ onDataChanged, n
             </div>
           </div>
         </div>
+      )}
+
+      {/* Faculty Availability Modal */}
+      {timingFaculty && settings && (
+        <FacultyAvailabilityModal
+          faculty={timingFaculty}
+          settings={settings}
+          onClose={() => setTimingFaculty(null)}
+          onSave={handleSaveAvailability}
+        />
       )}
     </div>
   );

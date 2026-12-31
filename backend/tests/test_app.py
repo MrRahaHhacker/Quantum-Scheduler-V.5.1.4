@@ -2,14 +2,50 @@ import io
 
 from openpyxl import load_workbook
 
-from backend.auth import create_session_token, hash_password, verify_password, verify_session_token
+from backend.auth import (
+    create_session_token,
+    hash_password,
+    is_auth_enabled,
+    verify_password,
+    verify_session_token,
+)
 from backend.data_utils import (
     compute_invalid_2h_starts,
+    is_faculty_slot_available,
     parse_and_validate_csv,
+    parse_faculty_availability,
     run_precheck,
 )
 from backend.db import DEFAULT_SETTINGS
 from backend.excel_export import generate_excel_bytes
+
+
+def test_auth_toggle_defaults_off_for_testing(monkeypatch):
+    monkeypatch.delenv("AUTH_ENABLED", raising=False)
+    assert is_auth_enabled() is False
+    monkeypatch.setenv("AUTH_ENABLED", "true")
+    assert is_auth_enabled() is True
+
+
+def test_faculty_availability_default_and_visiting_window():
+    default_avail = parse_faculty_availability("")
+    assert default_avail["mode"] == "default"
+    assert is_faculty_slot_available(default_avail, "Monday", 0)
+    assert is_faculty_slot_available(default_avail, "Friday", 6)
+
+    visiting = parse_faculty_availability({
+        "mode": "custom",
+        "faculty_type": "Visiting",
+        "earliest_slot": 2,
+        "latest_slot": 4,
+        "unavailable_days": ["Wednesday"],
+        "unavailable_slots": {"Monday": [3]},
+    })
+    assert not is_faculty_slot_available(visiting, "Monday", 0)
+    assert not is_faculty_slot_available(visiting, "Monday", 3)
+    assert is_faculty_slot_available(visiting, "Monday", 2)
+    assert not is_faculty_slot_available(visiting, "Wednesday", 2)
+    assert not is_faculty_slot_available(visiting, "Friday", 5)
 
 
 def test_scrypt_and_session_tokens():

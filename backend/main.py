@@ -19,15 +19,20 @@ from .auth import (
     get_env_admin_password,
     hash_password,
     is_admin_configured,
+    is_auth_enabled,
     require_admin,
     verify_admin_credentials,
 )
 from .data_utils import (
     ALLOWED_TABLES,
+    compute_active_days,
+    compute_invalid_2h_starts,
     format_slot_label,
     get_or_create_settings,
+    is_faculty_slot_available,
     load_entities_dict,
     parse_and_validate_csv,
+    parse_faculty_availability,
     run_precheck,
     seed_from_csv_if_empty,
     split_csv_list,
@@ -152,6 +157,27 @@ class VersionUpdatePayload(BaseModel):
     status: Optional[str] = Field(None, pattern="^(Draft|Published)$")
 
 
+class FacultyAvailabilityPayload(BaseModel):
+    mode: str = Field("default", pattern="^(default|custom)$")
+    faculty_type: str = Field("Regular", pattern="^(Regular|Visiting)$")
+    earliest_slot: int = Field(0, ge=0, le=20)
+    latest_slot: Optional[int] = Field(None, ge=0, le=20)
+    unavailable_days: List[str] = Field(default_factory=list)
+    unavailable_slots: Dict[str, List[int]] = Field(default_factory=dict)
+
+
+class MovePreviewPayload(BaseModel):
+    assignment_id: int
+    target_day: int = Field(..., ge=0, le=6)
+    target_slot: int = Field(..., ge=0, le=20)
+    view_kind: str = Field("course", pattern="^(course|faculty|lab)$")
+    entity_id: str = Field(..., min_length=1, max_length=100)
+
+
+class MoveExecutePayload(MovePreviewPayload):
+    force: bool = False
+
+
 # --- Public Health Route ---
 @app.get("/api/health")
 def health_check():
@@ -163,10 +189,20 @@ def health_check():
 def auth_status(request: Request, db: Session = Depends(get_db)):
     from .auth import extract_bearer_token, verify_session_token
 
+    enabled = is_auth_enabled()
     configured = is_admin_configured(db)
+    if not enabled:
+        return {
+            "auth_enabled": False,
+            "configured": configured,
+            "env_managed": bool(get_env_admin_password()),
+            "authenticated": True,
+            "username": "admin",
+        }
     token = extract_bearer_token(request)
     payload = verify_session_token(token or "")
     return {
+        "auth_enabled": True,
         "configured": configured,
         "env_managed": bool(get_env_admin_password()),
         "authenticated": payload is not None,
@@ -380,6 +416,31 @@ def delete_row(table_name: str, request: Request, db: Session = Depends(get_db))
     db.delete(row)
     db.commit()
     return {"ok": True, "rows": load_entities_dict(db)[table]}
+
+
+@app.put("/api/faculty/{faculty_id}/availability", dependencies=[Depends(require_admin)])
+def update_faculty_availability(
+    faculty_id: str,
+    body: FacultyAvailabilityPayload,
+    db: Session = Depends(get_db),
+):
+    row = db.query(Faculty).filter(Faculty.faculty_id == faculty_id.strip()).first()
+    if not row:
+        raise HTTPException(404, f"Faculty '{faculty_id}' not found.")
+    if body.mode == "default":
+        row.availability_json = ""
+    else:
+        if body.latest_slot is not None and body.latest_slot < body.earliest_slot:
+            raise HTTPException(400, "Latest available slot cannot be earlier than earliest available slot.")
+        normalized = parse_faculty_availability(body.model_dump())
+        row.availability_json = json.dumps(normalized)
+    db.commit()
+    return {
+        "ok": True,
+        "faculty_id": row.faculty_id,
+        "availability": parse_faculty_availability(row.availability_json),
+        "rows": load_entities_dict(db)["faculty"],
+    }
 
 
 # --- CSV Dry-Run Preview & Import ---
@@ -626,6 +687,7 @@ def get_version_detail(version_id: int, db: Session = Depends(get_db)):
     entities = json.loads(v.entities_snapshot_json) if v.entities_snapshot_json else load_entities_dict(db)
     assignments = [
         {
+            "id": a.id,
             "course_id": a.course_id,
             "subject_id": a.subject_id,
             "faculty_id": a.faculty_id,
@@ -637,7 +699,6 @@ def get_version_detail(version_id: int, db: Session = Depends(get_db)):
         }
         for a in v.assignments
     ]
-    from .data_utils import compute_active_days
     active_days, _ = compute_active_days(settings)
     return {
         **_serialize_version_summary(v),
@@ -648,6 +709,248 @@ def get_version_detail(version_id: int, db: Session = Depends(get_db)):
         "assignments": assignments,
         "solver_logs": v.solver_logs,
     }
+
+
+def _evaluate_move_or_swap(
+    version: TimetableVersion,
+    entities: Dict[str, Any],
+    settings: Dict[str, Any],
+    payload: MovePreviewPayload,
+    db: Session,
+) -> Dict[str, Any]:
+    """Validate dragging an assignment to (target_day, target_slot) in the current view."""
+    all_a = list(version.assignments)
+    src = next((a for a in all_a if a.id == payload.assignment_id), None)
+    if not src:
+        raise HTTPException(404, "Source class session not found.")
+
+    active_days, sat_slot_limit = compute_active_days(settings)
+    slots = settings.get("slots", [])
+    num_slots = len(slots)
+    if payload.target_day < 0 or payload.target_day >= len(active_days):
+        raise HTTPException(400, "Invalid target day.")
+
+    invalid_2h = compute_invalid_2h_starts(settings)
+    course_name = {c["course_id"]: c["course_name"] for c in entities.get("courses", [])}
+    fac_name = {f["faculty_id"]: f["faculty_name"] for f in entities.get("faculty", [])}
+    sub_name = {(s["course_id"], s["subject_id"]): s["subject_name"] for s in entities.get("subjects", [])}
+
+    # Prefer live DB faculty availability so visiting/commuter timing updates apply immediately
+    fac_avail_map = {
+        f.faculty_id: parse_faculty_availability(f.availability_json)
+        for f in db.query(Faculty).all()
+    }
+
+    def slot_label(s_idx: int) -> str:
+        if 0 <= s_idx < num_slots:
+            return slots[s_idx].get("label") or f"Slot {s_idx + 1}"
+        return f"Slot {s_idx + 1}"
+
+    def desc(a: TimetableAssignment) -> str:
+        sn = sub_name.get((a.course_id, a.subject_id), a.subject_id)
+        return f"{sn} ({a.course_id}, {fac_name.get(a.faculty_id, a.faculty_id)}, @{a.location_id})"
+
+    def matches_view(a: TimetableAssignment) -> bool:
+        if payload.view_kind == "course":
+            return a.course_id == payload.entity_id
+        if payload.view_kind == "faculty":
+            return a.faculty_id == payload.entity_id
+        return "Lab" in a.session_type and a.location_id == payload.entity_id
+
+    # Locate optional target session to swap within the same active view grid
+    swap_target = None
+    for a in all_a:
+        if a.id == src.id or not matches_view(a):
+            continue
+        if a.day_index == payload.target_day and a.slot_index <= payload.target_slot < a.slot_index + a.duration:
+            swap_target = a
+            break
+
+    # No-op drop back on itself
+    if src.day_index == payload.target_day and src.slot_index == payload.target_slot:
+        return {
+            "action": "noop",
+            "can_apply": True,
+            "hard_conflicts": [],
+            "warnings": [],
+            "source_summary": desc(src),
+            "target_summary": None,
+            "target_slot_label": f"{active_days[payload.target_day]} · {slot_label(payload.target_slot)}",
+            "swap_target_id": None,
+        }
+
+    src_new_day, src_new_slot = payload.target_day, payload.target_slot
+    tgt_new_day, tgt_new_slot = src.day_index, src.slot_index
+
+    hard_conflicts: List[str] = []
+    warnings: List[str] = []
+
+    planned = [(src, src_new_day, src_new_slot)]
+    if swap_target is not None:
+        planned.append((swap_target, tgt_new_day, tgt_new_slot))
+
+    moved_ids = {p[0].id for p in planned}
+    unaffected = [a for a in all_a if a.id not in moved_ids]
+
+    def day_cap(d_idx: int) -> int:
+        if sat_slot_limit > 0 and active_days[d_idx] == "Saturday":
+            return sat_slot_limit
+        return num_slots
+
+    def overlaps(slot_a: int, dur_a: int, slot_b: int, dur_b: int) -> bool:
+        return not (slot_a + dur_a <= slot_b or slot_b + dur_b <= slot_a)
+
+    # 1. Bounds, break crossing & faculty availability checks
+    for item, nd, ns in planned:
+        d_name = active_days[nd]
+        cap = day_cap(nd)
+        if ns < 0 or ns + item.duration > cap:
+            hard_conflicts.append(
+                f"Time boundary: {desc(item)} ({item.duration}h) does not fit starting at {d_name} {slot_label(ns)}."
+            )
+            continue
+        if item.duration == 2 and ns in invalid_2h:
+            hard_conflicts.append(
+                f"Break overlap: 2-hour lab {desc(item)} cannot cross a break starting at {d_name} {slot_label(ns)}."
+            )
+        avail = fac_avail_map.get(item.faculty_id)
+        for off in range(item.duration):
+            if not is_faculty_slot_available(avail, d_name, ns + off):
+                ftype = (avail or {}).get("faculty_type", "Regular")
+                hard_conflicts.append(
+                    f"Faculty unavailable ({ftype}): {fac_name.get(item.faculty_id, item.faculty_id)} is marked unavailable on {d_name} at {slot_label(ns + off)}."
+                )
+
+    # 2. Clashes against unaffected sessions
+    for item, nd, ns in planned:
+        d_name = active_days[nd]
+        for other in unaffected:
+            if other.day_index != nd:
+                continue
+            if not overlaps(ns, item.duration, other.slot_index, other.duration):
+                continue
+            if other.faculty_id == item.faculty_id:
+                hard_conflicts.append(
+                    f"Faculty clash: {fac_name.get(item.faculty_id, item.faculty_id)} is already teaching {desc(other)} on {d_name} at {slot_label(other.slot_index)}."
+                )
+            if other.course_id == item.course_id:
+                hard_conflicts.append(
+                    f"Course clash: {course_name.get(item.course_id, item.course_id)} already has {desc(other)} on {d_name} at {slot_label(other.slot_index)}."
+                )
+            if other.location_id == item.location_id:
+                hard_conflicts.append(
+                    f"Room/Lab clash: @{item.location_id} is occupied by {desc(other)} on {d_name} at {slot_label(other.slot_index)}."
+                )
+
+    # 3. Clash between swapped pair itself (possible if durations differ, e.g., 2h <-> 1h)
+    if swap_target is not None:
+        if src_new_day == tgt_new_day and overlaps(src_new_slot, src.duration, tgt_new_slot, swap_target.duration):
+            hard_conflicts.append(
+                f"Overlap during swap: {desc(src)} ({src.duration}h) overlaps {desc(swap_target)} ({swap_target.duration}h)."
+            )
+
+    # 4. Soft warnings: faculty daily load & duplicate lecture on same day
+    max_fac_day = int(settings.get("max_classes_per_day_faculty", 5))
+    max_lec_sub = int(settings.get("max_daily_lectures_per_subject", 1))
+    projected = unaffected + [
+        # lightweight proxy objects for warning math
+        type("P", (), {
+            "course_id": a.course_id,
+            "subject_id": a.subject_id,
+            "faculty_id": a.faculty_id,
+            "day_index": nd,
+            "duration": a.duration,
+            "session_type": a.session_type,
+        })()
+        for a, nd, _ in planned
+    ]
+    checked_fac_days = set()
+    checked_cs_days = set()
+    for item, nd, _ in planned:
+        if (item.faculty_id, nd) not in checked_fac_days:
+            checked_fac_days.add((item.faculty_id, nd))
+            total_h = sum(x.duration for x in projected if x.faculty_id == item.faculty_id and x.day_index == nd)
+            if total_h > max_fac_day:
+                warnings.append(
+                    f"Faculty daily load: {fac_name.get(item.faculty_id, item.faculty_id)} would teach {total_h} hrs on {active_days[nd]} (limit {max_fac_day})."
+                )
+        if item.session_type == "Lecture" and (item.course_id, item.subject_id, nd) not in checked_cs_days:
+            checked_cs_days.add((item.course_id, item.subject_id, nd))
+            cnt = sum(
+                1 for x in projected
+                if x.course_id == item.course_id and x.subject_id == item.subject_id and x.day_index == nd and x.session_type == "Lecture"
+            )
+            if cnt > max_lec_sub:
+                warnings.append(
+                    f"Multiple lectures: {sub_name.get((item.course_id, item.subject_id), item.subject_id)} ({item.course_id}) would occur {cnt} times on {active_days[nd]}."
+                )
+
+    return {
+        "action": "swap" if swap_target is not None else "move",
+        "can_apply": len(hard_conflicts) == 0,
+        "hard_conflicts": hard_conflicts,
+        "warnings": warnings,
+        "source_summary": desc(src),
+        "target_summary": desc(swap_target) if swap_target is not None else None,
+        "target_slot_label": f"{active_days[payload.target_day]} · {slot_label(payload.target_slot)}",
+        "swap_target_id": swap_target.id if swap_target is not None else None,
+    }
+
+
+@app.post("/api/versions/{version_id}/move-preview", dependencies=[Depends(require_admin)])
+def preview_move_assignment(
+    version_id: int,
+    body: MovePreviewPayload,
+    db: Session = Depends(get_db),
+):
+    v = db.query(TimetableVersion).filter(TimetableVersion.id == version_id).first()
+    if not v:
+        raise HTTPException(404, "Version not found.")
+    settings = json.loads(v.settings_snapshot_json)
+    entities = json.loads(v.entities_snapshot_json) if v.entities_snapshot_json else load_entities_dict(db)
+    return _evaluate_move_or_swap(v, entities, settings, body, db)
+
+
+@app.post("/api/versions/{version_id}/move", dependencies=[Depends(require_admin)])
+def apply_move_assignment(
+    version_id: int,
+    body: MoveExecutePayload,
+    db: Session = Depends(get_db),
+):
+    v = db.query(TimetableVersion).filter(TimetableVersion.id == version_id).first()
+    if not v:
+        raise HTTPException(404, "Version not found.")
+    settings = json.loads(v.settings_snapshot_json)
+    entities = json.loads(v.entities_snapshot_json) if v.entities_snapshot_json else load_entities_dict(db)
+    check = _evaluate_move_or_swap(v, entities, settings, body, db)
+
+    if check["action"] == "noop":
+        return {"ok": True, "check": check}
+    if not check["can_apply"] and not body.force:
+        raise HTTPException(status_code=409, detail=json.dumps(check))
+
+    src = db.query(TimetableAssignment).filter(
+        TimetableAssignment.id == body.assignment_id,
+        TimetableAssignment.version_id == version_id,
+    ).first()
+    if not src:
+        raise HTTPException(404, "Source assignment not found.")
+
+    old_day, old_slot = src.day_index, src.slot_index
+    swap_id = check["swap_target_id"]
+    if swap_id is not None:
+        tgt = db.query(TimetableAssignment).filter(
+            TimetableAssignment.id == swap_id,
+            TimetableAssignment.version_id == version_id,
+        ).first()
+        if tgt:
+            tgt.day_index = old_day
+            tgt.slot_index = old_slot
+
+    src.day_index = body.target_day
+    src.slot_index = body.target_slot
+    db.commit()
+    return {"ok": True, "check": check}
 
 
 @app.patch("/api/versions/{version_id}", dependencies=[Depends(require_admin)])

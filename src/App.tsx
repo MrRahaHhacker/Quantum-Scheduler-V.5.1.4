@@ -65,7 +65,7 @@ export default function App() {
       setAuth(status);
     } catch (err) {
       setBackendError(err instanceof Error ? err.message : 'Server unreachable');
-      setAuth({ configured: true, env_managed: false, authenticated: false, username: null });
+      setAuth({ auth_enabled: true, configured: true, env_managed: false, authenticated: false, username: null });
     }
   }, []);
 
@@ -177,16 +177,18 @@ export default function App() {
           ))}
         </nav>
 
-        <div className="p-3 border-t border-slate-200">
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium text-slate-600 hover:text-red-700 hover:bg-red-50 rounded-lg transition-colors cursor-pointer"
-          >
-            <LogOut className="w-4 h-4 shrink-0" />
-            <span>Sign Out</span>
-          </button>
-        </div>
+        {auth.auth_enabled && (
+          <div className="p-3 border-t border-slate-200">
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium text-slate-600 hover:text-red-700 hover:bg-red-50 rounded-lg transition-colors cursor-pointer"
+            >
+              <LogOut className="w-4 h-4 shrink-0" />
+              <span>Sign Out</span>
+            </button>
+          </div>
+        )}
       </aside>
 
       {/* Mobile Drawer */}
@@ -218,16 +220,18 @@ export default function App() {
                 </button>
               ))}
             </nav>
-            <div className="p-3 border-t border-slate-200">
-              <button
-                type="button"
-                onClick={handleLogout}
-                className="w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium text-slate-600"
-              >
-                <LogOut className="w-4 h-4" />
-                <span>Sign Out</span>
-              </button>
-            </div>
+            {auth.auth_enabled && (
+              <div className="p-3 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium text-slate-600"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>Sign Out</span>
+                </button>
+              </div>
+            )}
           </div>
           <div className="flex-1 bg-slate-900/40" onClick={() => setMobileMenuOpen(false)} />
         </div>

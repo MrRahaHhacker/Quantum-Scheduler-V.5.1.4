@@ -8,6 +8,7 @@ from ortools.sat.python import cp_model
 from .data_utils import (
     compute_active_days,
     compute_invalid_2h_starts,
+    is_faculty_slot_available,
     run_precheck,
     split_csv_list,
 )
@@ -95,6 +96,7 @@ def solve_timetable_ortools(
 
     # Precompute lookup maps (exact matching — fixes legacy regex bug on IDs like W&C.S / C & PD)
     faculty_subjects_map = {f["faculty_id"]: set(split_csv_list(f["subjects"])) for f in faculty}
+    faculty_avail_map = {f["faculty_id"]: f.get("availability") for f in faculty}
     lab_subjects_map = {l["lab_id"]: set(split_csv_list(l["subject_id"])) for l in labs}
     general_rooms = [r["room_id"] for r in rooms if not (r.get("course_id") or "").strip()]
 
@@ -140,11 +142,15 @@ def solve_timetable_ortools(
 
         for fid in possible_fac:
             safe_fid = fid.replace(" ", "_").replace("&", "_").replace("-", "_")
+            fac_avail = faculty_avail_map.get(fid)
             if lec_h > 0:
                 for room in lec_rooms:
                     for day in range(num_days):
+                        day_name = active_days[day]
                         day_cap = max_slot_for_day(day)
                         for slot in range(day_cap):
+                            if not is_faculty_slot_available(fac_avail, day_name, slot):
+                                continue
                             v = model.NewBoolVar(f"L_{safe_tag}_{safe_fid}_{day}_{slot}_{room}")
                             key = (cid, sid, fid, day, slot, room, "Lecture")
                             lec_vars[key] = v
@@ -161,10 +167,16 @@ def solve_timetable_ortools(
             if lab_h > 0:
                 for lab in possible_labs:
                     for day in range(num_days):
+                        day_name = active_days[day]
                         day_cap = max_slot_for_day(day)
                         if num_2h > 0:
                             for slot in range(day_cap - 1):
                                 if slot in invalid_2h_starts:
+                                    continue
+                                if not (
+                                    is_faculty_slot_available(fac_avail, day_name, slot)
+                                    and is_faculty_slot_available(fac_avail, day_name, slot + 1)
+                                ):
                                     continue
                                 v = model.NewBoolVar(f"L2_{safe_tag}_{safe_fid}_{day}_{slot}_{lab}")
                                 key = (cid, sid, fid, day, slot, lab, "Lab2H")
@@ -184,6 +196,8 @@ def solve_timetable_ortools(
                                 fac_week_dur[fid].append((v, 2))
                         if num_1h > 0:
                             for slot in range(day_cap):
+                                if not is_faculty_slot_available(fac_avail, day_name, slot):
+                                    continue
                                 v = model.NewBoolVar(f"L1_{safe_tag}_{safe_fid}_{day}_{slot}_{lab}")
                                 key = (cid, sid, fid, day, slot, lab, "Lab1H")
                                 lab1_vars[key] = v

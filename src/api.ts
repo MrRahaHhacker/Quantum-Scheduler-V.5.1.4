@@ -2,6 +2,8 @@ import type {
   AppSettings,
   AuthStatus,
   CsvPreviewResult,
+  FacultyAvailability,
+  MovePreviewResult,
   PrecheckResult,
   TableName,
   VersionDetail,
@@ -120,6 +122,43 @@ export const api = {
     request<{ ok: boolean }>(`/api/versions/${id}`, { method: 'DELETE' }),
   restoreVersionSettings: (id: number) =>
     request<{ ok: boolean; settings: AppSettings }>(`/api/versions/${id}/restore`, { method: 'POST' }),
+  saveFacultyAvailability: (facultyId: string, availability: FacultyAvailability) =>
+    request<{ ok: boolean; faculty_id: string; availability: FacultyAvailability; rows: Record<string, unknown>[] }>(
+      `/api/faculty/${encodeURIComponent(facultyId)}/availability`,
+      { method: 'PUT', body: JSON.stringify(availability) }
+    ),
+
+  previewMove: (
+    versionId: number,
+    payload: {
+      assignment_id: number;
+      target_day: number;
+      target_slot: number;
+      view_kind: 'course' | 'faculty' | 'lab';
+      entity_id: string;
+    }
+  ) =>
+    request<MovePreviewResult>(`/api/versions/${versionId}/move-preview`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  applyMove: (
+    versionId: number,
+    payload: {
+      assignment_id: number;
+      target_day: number;
+      target_slot: number;
+      view_kind: 'course' | 'faculty' | 'lab';
+      entity_id: string;
+      force?: boolean;
+    }
+  ) =>
+    request<{ ok: boolean; check: MovePreviewResult }>(`/api/versions/${versionId}/move`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   exportExcelUrl: (versionId: number, kind: 'course' | 'faculty' | 'lab') =>
     `${API_BASE}/api/versions/${versionId}/export/${kind}?token=${encodeURIComponent(sessionToken || '')}`,
 };

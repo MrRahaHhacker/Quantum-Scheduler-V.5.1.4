@@ -166,6 +166,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                     <td className="px-4 py-2.5 text-slate-900">
                       <span className="font-medium">{row.faculty_name}</span>
                       <span className="text-xs text-slate-400 font-mono ml-2">{row.faculty_id}</span>
+                      {row.custom_timing && (
+                        <span className="text-xs text-indigo-700 ml-2">
+                          · {row.faculty_type || 'Custom'} ({row.available_slots ?? 0} free)
+                        </span>
+                      )}
                     </td>
                     <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-800">
                       {row.estimated_hours.toFixed(1)}

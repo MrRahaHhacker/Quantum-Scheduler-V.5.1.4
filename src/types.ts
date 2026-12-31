@@ -3,10 +3,20 @@ export type TableName = 'courses' | 'subjects' | 'faculty' | 'rooms' | 'labs';
 export type NavSection = 'overview' | 'data' | 'settings' | 'generator' | 'timetables' | 'versions';
 
 export interface AuthStatus {
+  auth_enabled: boolean;
   configured: boolean;
   env_managed: boolean;
   authenticated: boolean;
   username: string | null;
+}
+
+export interface FacultyAvailability {
+  mode: 'default' | 'custom';
+  faculty_type: 'Regular' | 'Visiting';
+  earliest_slot: number;
+  latest_slot: number | null;
+  unavailable_days: string[];
+  unavailable_slots: Record<string, number[]>;
 }
 
 export interface SlotItem {
@@ -55,6 +65,7 @@ export interface FacultyRow {
   faculty_id: string;
   faculty_name: string;
   subjects: string;
+  availability?: FacultyAvailability;
 }
 
 export interface RoomRow {
@@ -106,6 +117,9 @@ export interface PrecheckResult {
     faculty_name: string;
     estimated_hours: number;
     limit: number;
+    available_slots?: number;
+    custom_timing?: boolean;
+    faculty_type?: 'Regular' | 'Visiting';
     overloaded: boolean;
   }[];
 }
@@ -134,6 +148,7 @@ export interface VersionSummary {
 }
 
 export interface AssignmentItem {
+  id: number;
   course_id: string;
   subject_id: string;
   faculty_id: string;
@@ -142,6 +157,17 @@ export interface AssignmentItem {
   duration: number;
   location_id: string;
   session_type: 'Lecture' | 'Lab2H' | 'Lab1H';
+}
+
+export interface MovePreviewResult {
+  action: 'move' | 'swap' | 'noop';
+  can_apply: boolean;
+  hard_conflicts: string[];
+  warnings: string[];
+  source_summary: string;
+  target_summary: string | null;
+  target_slot_label: string;
+  swap_target_id: number | null;
 }
 
 export interface TimelineRow {

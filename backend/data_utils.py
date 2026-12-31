@@ -1,8 +1,9 @@
 import csv
 import io
+import json
 import os
 from collections import defaultdict
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy.orm import Session
 
@@ -225,6 +226,80 @@ def get_or_create_settings(db: Session) -> AppSettings:
     return s
 
 
+def parse_faculty_availability(raw: Any) -> Dict[str, Any]:
+    """Normalize per-faculty availability JSON. Missing/empty defaults to all days and slots."""
+    base = {
+        "mode": "default",
+        "faculty_type": "Regular",
+        "earliest_slot": 0,
+        "latest_slot": None,
+        "unavailable_days": [],
+        "unavailable_slots": {},
+    }
+    if not raw:
+        return base
+    try:
+        data = raw if isinstance(raw, dict) else json.loads(str(raw))
+        if not isinstance(data, dict):
+            return base
+    except Exception:
+        return base
+
+    mode = "custom" if data.get("mode") == "custom" else "default"
+    fac_type = "Visiting" if data.get("faculty_type") == "Visiting" else "Regular"
+    earliest = max(0, parse_non_neg_int(data.get("earliest_slot", 0), 0))
+    latest_raw = data.get("latest_slot")
+    latest: Optional[int] = None
+    if latest_raw is not None and str(latest_raw).strip() != "":
+        latest = max(0, parse_non_neg_int(latest_raw, 0))
+    unavail_days = [str(d).strip() for d in (data.get("unavailable_days") or []) if str(d).strip()]
+    unavail_slots_clean: Dict[str, List[int]] = {}
+    for day_key, slot_list in (data.get("unavailable_slots") or {}).items():
+        if isinstance(slot_list, list):
+            unavail_slots_clean[str(day_key).strip()] = sorted({
+                int(s) for s in slot_list if isinstance(s, int) or str(s).isdigit()
+            })
+
+    return {
+        "mode": mode,
+        "faculty_type": fac_type,
+        "earliest_slot": earliest,
+        "latest_slot": latest,
+        "unavailable_days": unavail_days,
+        "unavailable_slots": unavail_slots_clean,
+    }
+
+
+def is_faculty_slot_available(availability: Optional[Dict[str, Any]], day_name: str, slot_index: int) -> bool:
+    """Return True if a faculty member can teach at (day_name, slot_index)."""
+    if not availability or availability.get("mode") != "custom":
+        return True
+    if day_name in (availability.get("unavailable_days") or []):
+        return False
+    earliest = int(availability.get("earliest_slot") or 0)
+    if slot_index < earliest:
+        return False
+    latest = availability.get("latest_slot")
+    if latest is not None and slot_index > int(latest):
+        return False
+    blocked = (availability.get("unavailable_slots") or {}).get(day_name) or []
+    if slot_index in blocked:
+        return False
+    return True
+
+
+def count_faculty_available_slots(availability: Optional[Dict[str, Any]], settings: Dict[str, Any]) -> int:
+    active_days, sat_slot_limit = compute_active_days(settings)
+    num_slots = len(settings.get("slots", []))
+    total = 0
+    for day_name in active_days:
+        cap = sat_slot_limit if (sat_slot_limit > 0 and day_name == "Saturday") else num_slots
+        for s in range(cap):
+            if is_faculty_slot_available(availability, day_name, s):
+                total += 1
+    return total
+
+
 def load_entities_dict(db: Session) -> Dict[str, List[Dict[str, Any]]]:
     courses = [{"course_id": c.course_id, "course_name": c.course_name} for c in db.query(Course).order_by(Course.course_id).all()]
     subjects = [
@@ -239,7 +314,15 @@ def load_entities_dict(db: Session) -> Dict[str, List[Dict[str, Any]]]:
         }
         for s in db.query(Subject).order_by(Subject.course_id, Subject.subject_id).all()
     ]
-    faculty = [{"faculty_id": f.faculty_id, "faculty_name": f.faculty_name, "subjects": f.subjects} for f in db.query(Faculty).order_by(Faculty.faculty_id).all()]
+    faculty = [
+        {
+            "faculty_id": f.faculty_id,
+            "faculty_name": f.faculty_name,
+            "subjects": f.subjects,
+            "availability": parse_faculty_availability(f.availability_json),
+        }
+        for f in db.query(Faculty).order_by(Faculty.faculty_id).all()
+    ]
     rooms = [{"room_id": r.room_id, "capacity": r.capacity, "course_id": r.course_id or ""} for r in db.query(Room).order_by(Room.room_id).all()]
     labs = [{"lab_id": l.lab_id, "subject_id": l.subject_id, "capacity": l.capacity} for l in db.query(Lab).order_by(Lab.lab_id).all()]
     return {
@@ -379,9 +462,16 @@ def run_precheck(entities: Dict[str, List[Dict[str, Any]]], settings: Dict[str, 
     faculty_workload_preview = []
     for f in faculty:
         fid = f["faculty_id"]
+        avail = f.get("availability")
+        avail_slots = count_faculty_available_slots(avail, settings)
         est = round(faculty_est_hours.get(fid, 0.0), 1)
-        overloaded = est > max_weekly
-        if overloaded:
+        effective_limit = min(max_weekly, avail_slots)
+        overloaded = est > effective_limit
+        if avail and avail.get("mode") == "custom" and est > avail_slots:
+            warnings.append(
+                f"Visiting/custom faculty '{f['faculty_name']}' ({fid}) only has {avail_slots} available slots/wk for an estimated {est} hrs."
+            )
+        elif overloaded:
             warnings.append(
                 f"Faculty '{f['faculty_name']}' ({fid}) estimated load is {est} hrs/wk (limit {max_weekly} hrs) — may still solve if shared subjects shift to peers."
             )
@@ -390,6 +480,9 @@ def run_precheck(entities: Dict[str, List[Dict[str, Any]]], settings: Dict[str, 
             "faculty_name": f["faculty_name"],
             "estimated_hours": est,
             "limit": max_weekly,
+            "available_slots": avail_slots,
+            "custom_timing": bool(avail and avail.get("mode") == "custom"),
+            "faculty_type": (avail or {}).get("faculty_type", "Regular"),
             "overloaded": overloaded,
         })
 

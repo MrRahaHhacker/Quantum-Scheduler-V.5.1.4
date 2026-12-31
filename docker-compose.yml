@@ -5,6 +5,7 @@ services:
       - "8000:8000"
     environment:
       PORT: "8000"
+      AUTH_ENABLED: "${AUTH_ENABLED:-false}"
       ADMIN_PASSWORD: "${ADMIN_PASSWORD:-}"
       SESSION_SECRET: "${SESSION_SECRET:-}"
       DATABASE_URL: "sqlite:////app/storage/quantum_scheduler.db"
