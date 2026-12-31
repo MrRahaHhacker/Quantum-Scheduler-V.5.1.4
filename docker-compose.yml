@@ -1,0 +1,17 @@
+services:
+  quantum-scheduler:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      PORT: "8000"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-}"
+      SESSION_SECRET: "${SESSION_SECRET:-}"
+      DATABASE_URL: "sqlite:////app/storage/quantum_scheduler.db"
+      ALLOWED_ORIGINS: "http://localhost:8000,http://127.0.0.1:8000"
+    volumes:
+      - qs_storage:/app/storage
+    restart: unless-stopped
+
+volumes:
+  qs_storage:
